@@ -411,12 +411,12 @@ baseline：
 
 ```sh
 zig build benchmarks -Doptimize=ReleaseFast
-./zig-out/bin/swoop-target-http
-./zig-out/bin/swoop-target-ws
-./zig-out/bin/swoop-target-tcp
-./zig-out/bin/swoop-client-http --help
-./zig-out/bin/swoop-client-ws --help
-./zig-out/bin/swoop-client-tcp --help
+./zig-out/bin/http-server
+./zig-out/bin/ws-server
+./zig-out/bin/tcp-server
+./zig-out/bin/swoop-http --help
+./zig-out/bin/swoop-ws --help
+./zig-out/bin/swoop-tcp --help
 ```
 
 ## 7. 与“通用插件系统”的取舍

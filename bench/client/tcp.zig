@@ -12,7 +12,7 @@ const read_timeout_ms: u64 = 30_000;
 const write_timeout_ms: u64 = 30_000;
 
 const spec: workload.Spec = .{
-    .executable = "swoop-client-tcp",
+    .executable = "swoop-tcp",
     .scenario_name = "tcp-benchmark",
     .transaction_name = "tcp.round_trip",
     .description = "Framed TCP echo benchmark.",

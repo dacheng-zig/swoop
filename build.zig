@@ -73,8 +73,8 @@ pub fn build(b: *std.Build) void {
     });
     swoop_mod.addOptions("swoop_build_options", swoop_build_options);
 
-    // Benchmark clients and their loopback targets share one build step.
-    const benchmarks_step = b.step("benchmarks", "Build benchmark clients and targets");
+    // Benchmark clients and their loopback servers share one build step.
+    const benchmarks_step = b.step("benchmarks", "Build benchmark clients and servers");
     for ([_][]const u8{ "http", "ws", "tcp" }) |protocol| {
         const client_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("bench/client/{s}.zig", .{protocol})),
@@ -83,23 +83,23 @@ pub fn build(b: *std.Build) void {
         });
         client_module.addImport("swoop", swoop_mod);
         const client = b.addExecutable(.{
-            .name = b.fmt("swoop-client-{s}", .{protocol}),
+            .name = b.fmt("swoop-{s}", .{protocol}),
             .root_module = client_module,
         });
         benchmarks_step.dependOn(&b.addInstallArtifact(client, .{}).step);
 
-        const target_module = b.createModule(.{
-            .root_source_file = b.path(b.fmt("bench/target/{s}.zig", .{protocol})),
+        const server_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("bench/server/{s}.zig", .{protocol})),
             .target = target,
             .optimize = optimize,
         });
-        target_module.addImport("talon", talon_dep.module("talon"));
-        target_module.addImport("zio", zio_dep.module("zio"));
-        const bench_target = b.addExecutable(.{
-            .name = b.fmt("swoop-target-{s}", .{protocol}),
-            .root_module = target_module,
+        server_module.addImport("talon", talon_dep.module("talon"));
+        server_module.addImport("zio", zio_dep.module("zio"));
+        const bench_server = b.addExecutable(.{
+            .name = b.fmt("{s}-server", .{protocol}),
+            .root_module = server_module,
         });
-        benchmarks_step.dependOn(&b.addInstallArtifact(bench_target, .{}).step);
+        benchmarks_step.dependOn(&b.addInstallArtifact(bench_server, .{}).step);
     }
 
     const ws_message_module = b.createModule(.{
@@ -109,7 +109,7 @@ pub fn build(b: *std.Build) void {
     });
     ws_message_module.addImport("swoop", swoop_mod);
     const ws_message_client = b.addExecutable(.{
-        .name = "swoop-client-ws-message",
+        .name = "swoop-ws-message",
         .root_module = ws_message_module,
     });
     benchmarks_step.dependOn(&b.addInstallArtifact(ws_message_client, .{}).step);

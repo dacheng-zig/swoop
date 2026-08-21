@@ -9,7 +9,7 @@ const payload_bytes: usize = 32;
 const read_timeout_ms: u64 = 30_000;
 
 const spec: workload.Spec = .{
-    .executable = "swoop-client-ws-message",
+    .executable = "swoop-ws-message",
     .scenario_name = "websocket-message-benchmark",
     .transaction_name = "ws.message_round_trip",
     .description = "Persistent WebSocket message echo benchmark.",

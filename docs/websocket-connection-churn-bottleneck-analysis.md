@@ -5,7 +5,7 @@
 > 压测命令：
 >
 > ```sh
-> ./zig-out/bin/swoop-client-ws --duration-ms 10000 --vus 200 \
+> ./zig-out/bin/swoop-ws --duration-ms 10000 --vus 200 \
 >   ws://127.0.0.1:19091/ | jq
 > ```
 
@@ -23,7 +23,7 @@ WebSocket 会话事务数。每次事务包含：
 因此该结果不能与约 280k req/s 的 HTTP keep-alive 压测直接比较。HTTP 数字 主要表示已建立连接上的请求/响应吞吐；WS
 数字主要表示连接建立、协议升级、 单次消息往返和关闭的组合吞吐。
 
-实验 10 已增加独立的 `swoop-client-ws-message` 长连接基准。同机、200 VU、 32B lockstep echo 的三轮交替对照中，HTTP
+实验 10 已增加独立的 `swoop-ws-message` 长连接基准。同机、200 VU、 32B lockstep echo 的三轮交替对照中，HTTP
 keep-alive 中位数为 270.8k req/s， persistent WS 中位数为 286.2k messages/s。两者处于同一量级，WS 还高 5.7%。 因此“280k HTTP
 vs 35k WS”的约 8 倍差异已经得到直接解释：差异来自是否每轮 重建连接，而不是 WS framing 的吞吐上限。
 
@@ -158,9 +158,9 @@ WS Session 继续跨入 measured stage。HTTP 能跨阶段是因为 HTTP Client 
 
 现在已区分两个 workload：
 
-- `swoop-client-ws`：每轮建连、Upgrade、单消息 echo、关闭，报告完整
+- `swoop-ws`：每轮建连、Upgrade、单消息 echo、关闭，报告完整
   `ws.round_trip` 的 sessions/s；
-- `swoop-client-ws-message`：每 VU 在每个 stage 内独占一条长期连接，报告
+- `swoop-ws-message`：每 VU 在每个 stage 内独占一条长期连接，报告
   `ws.message_round_trip` 的 messages/s 和 message RTT。
 
 当前 message workload 明确采用 lockstep RTT 语义，且 warmup 与 measured stage 分别建连；它不声称复用 warmup 的
@@ -1140,7 +1140,7 @@ CX3 有 20,181 个失败，不能作为健康吞吐样本。两个健康 HTTP-C 
 新增永久基准二进制：
 
 ```sh
-./zig-out/bin/swoop-client-ws-message \
+./zig-out/bin/swoop-ws-message \
   --duration-ms 10000 --warmup-ms 1000 --vus 200 \
   ws://127.0.0.1:19091/
 ```
@@ -1285,7 +1285,7 @@ batches/s，实际 messages/s 为 batch RPS 乘 8。batch latency 也不能冒�
 4. 由于逐帧 flush 仍存在，本实验没有证明减少 send syscall 的收益；它证明的是 多 in-flight message 和减少严格
    request/response 交替等待的收益；
 5. pipeline 改变了延迟、背压、错误归属和应用关联语义，不能替换默认 lockstep workload，也不能把 batch p99 当单消息 p99；
-6. 临时 pipeline 源码已恢复，最终 `swoop-client-ws-message` 仍保持一个 in-flight message。若产品需要最大吞吐模式，应另建显式
+6. 临时 pipeline 源码已恢复，最终 `swoop-ws-message` 仍保持一个 in-flight message。若产品需要最大吞吐模式，应另建显式
    workload，并增加 message ID、 有界窗口、独立 sender/receiver、背压和 per-message latency 关联。
 
 实验 11 进一步收窄了长期连接瓶颈：约 270k-290k messages/s 不是 WS framing 的 硬上限，而是当前 lockstep 合同下

@@ -7,7 +7,7 @@ var target_origin: swoop.http.Origin = undefined;
 var request_target: []const u8 = "";
 
 const spec: workload.Spec = .{
-    .executable = "swoop-client-http",
+    .executable = "swoop-http",
     .scenario_name = "http-benchmark",
     .transaction_name = "http.get",
     .description = "HTTP benchmark.",
