@@ -1,0 +1,19 @@
+.{
+    .name = .swoop,
+    .version = "0.0.1",
+    .fingerprint = 0x7f537f6efb35e92d,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .talon = .{ .path = "../talon" },
+        .zio = .{ .path = "../zio" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "docs",
+        "README.md",
+        "LICENSE",
+    },
+}
