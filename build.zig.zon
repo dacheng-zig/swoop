@@ -1,11 +1,17 @@
 .{
     .name = .swoop,
-    .version = "0.0.1",
+    .version = "0.1.0",
     .fingerprint = 0x7f537f6efb35e92d,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .talon = .{ .path = "../talon" },
-        .zio = .{ .path = "../zio" },
+        .talon = .{
+            .url = "https://codeload.github.com/dacheng-zig/talon/tar.gz/03eaf14b7de10ed0934723cdb798f7870bc935eb",
+            .hash = "talon-0.1.0-2ZGSTdR3CQC-Y91wnGBEYmHRzcCKWnSNl461aMV2N4yU",
+        },
+        .zio = .{
+            .url = "https://codeload.github.com/lalinsky/zio/tar.gz/34510ecd0e41192eb4d379a047226269c4a1a56f",
+            .hash = "zio-0.17.0-xHbVVJRBKQDIlz7hLibEGv0nV8F4Aj_J4HTtgDmDF1V4",
+        },
     },
     .paths = .{
         "build.zig",

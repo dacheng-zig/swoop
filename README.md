@@ -17,7 +17,7 @@
 ## 环境
 
 - Zig `0.16.0`
-- 与本仓库同级的 `talon` 和 `zio` checkout（当前开发依赖为 `../talon`、`../zio`）
+- 首次构建需联网获取 `talon` 和 `zio`；GitHub 地址、固定提交和校验值见 `build.zig.zon`。
 
 ## 快速运行
 
