@@ -68,7 +68,7 @@ test "HTTP client pools connections, verifies responses, handles chunked bodies,
                 var response = try vu.http.get(self.origin, "/chunked");
                 defer response.deinit();
                 try response.expectStatus(200);
-                var body = try response.readBody(64);
+                var body = try response.readBody(13);
                 defer body.deinit();
                 try body.expectEqual("hello chunked");
             }
@@ -76,6 +76,14 @@ test "HTTP client pools connections, verifies responses, handles chunked bodies,
             const pool = vu.http.poolStats();
             self.pool_created = pool.created;
             self.pool_reused = pool.reused;
+
+            // Chunked body exceeding max_decoded_bytes fails and closes the connection.
+            {
+                var response = try vu.http.get(self.origin, "/chunked");
+                defer response.deinit();
+                try response.expectStatus(200);
+                try std.testing.expectError(error.HttpResourceLimit, response.readBody(12));
+            }
 
             // Redirects are never followed automatically.
             {
@@ -323,6 +331,14 @@ test "HTTP normalizes query-only URL targets, honors Connection: close, and reje
             try std.testing.expectError(error.HttpProtocolFailed, vu.http.request(.{
                 .origin = origin,
                 .target = "/bad\r\npath",
+            }));
+            try std.testing.expectError(error.HttpProtocolFailed, vu.http.request(.{
+                .origin = .{ .scheme = .http, .host = "127.0.0.1\r\nX-Injected: 1", .port = self.port },
+                .target = "/ok",
+            }));
+            try std.testing.expectError(error.HttpProtocolFailed, vu.http.request(.{
+                .origin = .{ .scheme = .http, .host = "127.0.0.1", .port = 0 },
+                .target = "/ok",
             }));
         }
     };

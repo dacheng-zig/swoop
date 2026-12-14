@@ -137,6 +137,25 @@ fn classifySchemeError(url: []const u8) ParseError {
         error.InvalidUrl;
 }
 
+pub fn isValidHost(host: []const u8) bool {
+    if (host.len == 0) return false;
+    for (host) |b| {
+        if (b <= 0x20 or b >= 0x7F) return false;
+        switch (b) {
+            '/', '?', '#', '@', '[', ']' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+pub fn isValidRequestTarget(request_target: []const u8) bool {
+    for (request_target) |b| {
+        if (b <= 0x20 or b == 0x7F) return false;
+    }
+    return true;
+}
+
 fn parsePathTarget(rest: []const u8, default_port: u16) error{InvalidUrl}!PathParts {
     if (std.mem.indexOfScalar(u8, rest, '#') != null) return error.InvalidUrl;
 
@@ -146,6 +165,7 @@ fn parsePathTarget(rest: []const u8, default_port: u16) error{InvalidUrl}!PathPa
         "/"
     else
         rest[authority_end..];
+    if (!isValidRequestTarget(request_target)) return error.InvalidUrl;
 
     return .{
         .host = authority.host,
@@ -161,8 +181,8 @@ fn parseAuthority(authority: []const u8, default_port: ?u16) error{InvalidUrl}!A
 
     if (authority[0] == '[') {
         const close = std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidUrl;
-        if (close == 1) return error.InvalidUrl;
         const host = authority[1..close];
+        if (!isValidHost(host)) return error.InvalidUrl;
         const suffix = authority[close + 1 ..];
         if (suffix.len == 0) {
             return .{ .host = host, .port = default_port orelse return error.InvalidUrl };
@@ -175,12 +195,15 @@ fn parseAuthority(authority: []const u8, default_port: ?u16) error{InvalidUrl}!A
         if (colon == 0 or colon + 1 == authority.len) return error.InvalidUrl;
         // Reject unbracketed IPv6 literals with multiple colons.
         if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') != null) return error.InvalidUrl;
+        const host = authority[0..colon];
+        if (!isValidHost(host)) return error.InvalidUrl;
         return .{
-            .host = authority[0..colon],
+            .host = host,
             .port = try parsePort(authority[colon + 1 ..]),
         };
     }
 
+    if (!isValidHost(authority)) return error.InvalidUrl;
     return .{
         .host = authority,
         .port = default_port orelse return error.InvalidUrl,

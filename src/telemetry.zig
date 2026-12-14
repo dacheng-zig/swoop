@@ -336,7 +336,7 @@ pub const ProtocolState = struct {
 pub const Shard = struct {
     pub const max_error_samples = 8;
 
-    allocator: std.mem.Allocator,
+    allocator: std.mem.Allocator align(std.atomic.cache_line),
     started: u64 = 0,
     succeeded: u64 = 0,
     failed: u64 = 0,
@@ -349,6 +349,7 @@ pub const Shard = struct {
     error_samples: [max_error_samples]ErrorSample = @splat(.{}),
     error_sample_count: usize = 0,
     last_error_cause: ?ErrorCause = null,
+    last_recorded_error: ?anyerror = null,
     transactions: TransactionTable = .{},
     websocket: WebSocketMetrics = .{},
     tcp: TcpMetrics = .{},
@@ -377,6 +378,7 @@ pub const Shard = struct {
         self.queue_delay_dropped = 0;
         self.error_sample_count = 0;
         self.last_error_cause = null;
+        self.last_recorded_error = null;
         self.transactions.clearRetainingCapacity();
         self.websocket = .{};
         self.tcp = .{};
@@ -393,8 +395,7 @@ pub const Shard = struct {
         if (record_global) {
             self.started += 1;
             self.succeeded += 1;
-            if (latency_us > HdrHistogram.highest_trackable_us) self.latency.overflow_count += 1;
-            self.latency.recordIndex(bucket_index, latency_us);
+            self.latency.recordPrecomputed(bucket_index, latency_us);
         }
 
         if (self.transactions.getOrPut(self.allocator, transaction)) |entry| {
@@ -421,8 +422,7 @@ pub const Shard = struct {
         if (record_global) {
             self.started += 1;
             self.failed += 1;
-            if (latency_us > HdrHistogram.highest_trackable_us) self.latency.overflow_count += 1;
-            self.latency.recordIndex(bucket_index, latency_us);
+            self.latency.recordPrecomputed(bucket_index, latency_us);
 
             if (self.error_sample_count < self.error_samples.len) {
                 self.error_samples[self.error_sample_count] = .initTransaction(transaction, code, message);
@@ -457,6 +457,17 @@ pub const Shard = struct {
 
     pub fn clearErrorCause(self: *Shard) void {
         self.last_error_cause = null;
+        self.last_recorded_error = null;
+    }
+
+    pub fn noteRecordedError(self: *Shard, err: anyerror) void {
+        self.last_recorded_error = err;
+    }
+
+    pub fn consumeRecordedError(self: *Shard, err: anyerror) bool {
+        const recorded = self.last_recorded_error;
+        self.last_recorded_error = null;
+        return recorded != null and recorded.? == err;
     }
 
     pub fn takeErrorCause(self: *Shard, mapped: anyerror) ?anyerror {

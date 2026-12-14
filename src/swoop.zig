@@ -68,6 +68,8 @@ pub const runMainWithOptions = runner.runMainWithOptions;
 test "core runtime structs keep stack footprints compact and coroutine-safe" {
     try std.testing.expect(@sizeOf(telemetry.CompactHistogram) <= 2880);
     try std.testing.expect(@sizeOf(telemetry.Shard) <= 16 * 1024);
+    try std.testing.expect(@alignOf(telemetry.Shard) >= std.atomic.cache_line);
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(telemetry.Shard) % std.atomic.cache_line);
     try std.testing.expect(@sizeOf(Report) <= 20 * 1024);
     try std.testing.expect(@sizeOf(http.Client) <= 128);
     try std.testing.expect(@sizeOf(http.Client.Response) <= 512);

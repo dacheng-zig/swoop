@@ -214,6 +214,7 @@ pub const Report = struct {
             }
         }
         try self.appendStage(stage_metrics.*);
+        stage_metrics.transactions = .{};
     }
 
     /// Records connection close counts produced while tearing down persistent
@@ -408,27 +409,49 @@ pub const Report = struct {
         if (self.queue_delay_dropped != 0) return false;
         if (self.transactions.cardinality_overflow != 0) return false;
         for (self.thresholdResults()) |*result| {
-            if (result.metric != .latency_p99_us) continue;
-            const summary = self.summaryFor(.{
+            const scope: threshold.Scope = .{
                 .stage = result.stageSlice(),
                 .transaction = result.transactionSlice(),
-            });
-            if (!summary.latency_complete) return false;
+            };
+            if (scope.stage) |stage_name| {
+                if (self.findStage(stage_name)) |stage| {
+                    if (stage.transactions.cardinality_overflow != 0) return false;
+                }
+            }
+            if (result.metric == .latency_p99_us and !self.latencyCompleteFor(scope)) {
+                return false;
+            }
         }
         return true;
     }
 
+    fn latencyCompleteFor(self: *const Report, scope_value: threshold.Scope) bool {
+        if (scope_value.stage) |stage_name| {
+            const stage = self.findStage(stage_name) orelse return true;
+            if (scope_value.transaction) |transaction_name| {
+                const transaction = stage.findTransaction(transaction_name) orelse return true;
+                return transaction.latency.complete();
+            }
+            return stage.latency.complete();
+        }
+        if (scope_value.transaction) |transaction_name| {
+            const transaction = self.findTransaction(transaction_name) orelse return true;
+            return transaction.latency.complete();
+        }
+        return self.latency.complete();
+    }
+
     fn summaryFor(self: *const Report, scope_value: threshold.Scope) threshold.Summary {
         if (scope_value.stage) |stage_name| {
-            const stage = self.findStage(stage_name) orelse return .{ .latency_complete = false };
+            const stage = self.findStage(stage_name) orelse return .{};
             if (scope_value.transaction) |transaction_name| {
-                const transaction = stage.findTransaction(transaction_name) orelse return .{ .latency_complete = false };
+                const transaction = stage.findTransaction(transaction_name) orelse return .{};
                 return transactionSummary(transaction);
             }
             return stageSummary(stage);
         }
         if (scope_value.transaction) |transaction_name| {
-            const transaction = self.findTransaction(transaction_name) orelse return .{ .latency_complete = false };
+            const transaction = self.findTransaction(transaction_name) orelse return .{};
             return transactionSummary(transaction);
         }
         return .{
@@ -438,6 +461,7 @@ pub const Report = struct {
             .failed = self.failed,
             .planned_starts = self.planned_starts,
             .actual_starts = self.actual_starts,
+            .latency_complete = self.latency.complete(),
         };
     }
 
@@ -643,4 +667,15 @@ test "conservative conclusion distinguishes pass fail and inconclusive evidence"
     dropped_qdelay.finalizeConclusion();
     try std.testing.expectEqual(Verdict.inconclusive, dropped_qdelay.conclusion.verdict);
     try std.testing.expect(!dropped_qdelay.conclusion.evidence_complete);
+
+    var missing_tx: Report = .init(std.testing.allocator);
+    defer missing_tx.deinit();
+    missing_tx.succeeded = 10;
+    missing_tx.evaluateThresholds(&.{.{ .latency_p99_us = .{
+        .less_than = 1_000,
+        .scope = .{ .transaction = "never_ran" },
+    } }});
+    missing_tx.finalizeConclusion();
+    try std.testing.expect(missing_tx.conclusion.evidence_complete);
+    try std.testing.expectEqual(Verdict.fail, missing_tx.conclusion.verdict);
 }

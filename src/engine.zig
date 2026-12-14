@@ -89,7 +89,7 @@ const OpenRatePacer = struct {
 
 fn ClosedSlot(comptime Binding: type) type {
     return struct {
-        vu: Vu,
+        vu: Vu align(std.atomic.cache_line),
         vu_state: Binding.StateSlot = Binding.emptyStateSlot(),
         barrier: *StageBarrier = undefined,
         iterations_started: u64 = 0,
@@ -101,7 +101,7 @@ fn ClosedSlot(comptime Binding: type) type {
 
 fn OpenSlot(comptime Binding: type) type {
     return struct {
-        vu: Vu,
+        vu: Vu align(std.atomic.cache_line),
         vu_state: Binding.StateSlot = Binding.emptyStateSlot(),
         wake: zio.Event = .init,
         iterations_completed: u64 = 0,
@@ -199,15 +199,8 @@ fn RetainedPool(comptime Binding: type) type {
             random_seed: u64,
             rep: *report_mod.Report,
         ) !*ClosedWorkers {
-            switch (self.*) {
-                .closed => |*workers| {
-                    if (workers.slots.len == vus) return workers;
-                    workers.deinit(allocator, rep);
-                },
-                .open => |*workers| workers.deinit(allocator, rep),
-                .none => {},
-            }
-            self.* = .none;
+            if (self.* == .closed and self.closed.slots.len == vus) return &self.closed;
+            self.deinit(allocator, rep);
             self.* = .{ .closed = try ClosedWorkers.init(
                 allocator,
                 context,
@@ -229,15 +222,8 @@ fn RetainedPool(comptime Binding: type) type {
             random_seed: u64,
             rep: *report_mod.Report,
         ) !*OpenWorkers {
-            switch (self.*) {
-                .open => |*workers| {
-                    if (workers.slots.len == max_vus) return workers;
-                    workers.deinit(allocator, rep);
-                },
-                .closed => |*workers| workers.deinit(allocator, rep),
-                .none => {},
-            }
-            self.* = .none;
+            if (self.* == .open and self.open.slots.len == max_vus) return &self.open;
+            self.deinit(allocator, rep);
             self.* = .{ .open = try OpenWorkers.init(
                 allocator,
                 context,

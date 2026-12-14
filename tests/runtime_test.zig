@@ -830,3 +830,51 @@ test "runtime rejects duplicate stage names" {
         .plan = .{ .stages = &duplicate },
     }));
 }
+
+test "same-error untracked failure after caught transaction is still recorded and generic receiver works" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const Scenario = struct {
+        marker: u32 = 7,
+
+        fn genericStep(self: anytype, _: *swoop.Vu) anyerror!void {
+            if (self.marker != 7) return error.UnexpectedMarker;
+        }
+
+        pub fn run(self: *const @This(), vu: *swoop.Vu) !void {
+            if (vu.iteration > 0) {
+                try zio.sleep(.fromMilliseconds(20));
+                return;
+            }
+            try vu.transaction("generic.ok", genericStep, .{self});
+            vu.transaction("tx.bad", struct {
+                fn call(v: *swoop.Vu) !void {
+                    _ = try v.http.request(.{
+                        .origin = .{ .scheme = .http, .host = "127.0.0.1", .port = 80 },
+                        .target = "/bad\r\npath",
+                    });
+                }
+            }.call, .{}) catch {};
+
+            // Untracked request failing with the exact same error code must not be suppressed.
+            _ = try vu.http.request(.{
+                .origin = .{ .scheme = .http, .host = "127.0.0.1", .port = 80 },
+                .target = "/also\r\nbad",
+            });
+        }
+    };
+
+    const stages = [_]swoop.Stage{.{ .closed_vus = .{
+        .vus = 1,
+        .duration = .fromMilliseconds(10),
+    } }};
+    const scenario: Scenario = .{};
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(u64, 1), report.findTransaction("generic.ok").?.succeeded);
+    try std.testing.expectEqual(@as(u64, 2), report.failed);
+}

@@ -79,6 +79,9 @@ test "targets reject malformed URLs consistently" {
         .{ .http_url = "http://example.test/path#fragment", .ws_url = "ws://example.test/path#fragment" },
         .{ .http_url = "http://example.test:/", .ws_url = "ws://example.test:/" },
         .{ .http_url = "http://[::1/", .ws_url = "ws://[::1/" },
+        .{ .http_url = "http://evil.test\r\nX-Injected:1/", .ws_url = "ws://evil.test\r\nX-Injected:1/" },
+        .{ .http_url = "http://example.test/bad path", .ws_url = "ws://example.test/bad path" },
+        .{ .http_url = "http://example.test/bad\r\npath", .ws_url = "ws://example.test/bad\r\npath" },
     };
 
     for (cases) |case| {
@@ -118,6 +121,8 @@ test "TCP targets reject non-endpoint URL components and invalid authorities" {
         "tcp://user@example.test:443",
         "tcp://::1:443",
         "tcp://[::1]",
+        "tcp://evil.test\r\n:443",
+        "tcp://bad host:443",
     };
     for (invalid_urls) |url| {
         try std.testing.expectError(error.InvalidUrl, swoop.tcp.Target.parse(url));

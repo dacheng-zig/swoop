@@ -63,9 +63,12 @@ test "TCP direct I/O meters real loopback bytes and lifecycle once" {
             });
             try stream.writeAll("hello");
             try stream.flush();
-            var response: [5]u8 = undefined;
-            _ = try stream.readAtLeast(&response, response.len);
-            try std.testing.expectEqualStrings("world", &response);
+            var first_byte: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), try stream.read(&first_byte));
+            try std.testing.expectEqual(@as(u8, 'w'), first_byte[0]);
+            var rest: [4]u8 = undefined;
+            _ = try stream.readAtLeast(&rest, rest.len);
+            try std.testing.expectEqualStrings("orld", &rest);
 
             stream.deinit();
             stream.deinit();
@@ -360,6 +363,9 @@ test "TCP peer disconnect and read timeout retain distinct causes" {
                 error.TcpRemoteClosed,
                 vu.transaction("tcp.remote", readOne, .{&closed}),
             );
+            try std.testing.expect(closed.raw == null);
+            try std.testing.expectError(error.TcpRemoteClosed, closed.shutdownWrite());
+            try std.testing.expectError(error.TcpRemoteClosed, closed.shutdownRead());
 
             var silent = try vu.connectTcp(.{
                 .host = "127.0.0.1",

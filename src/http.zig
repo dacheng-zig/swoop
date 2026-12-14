@@ -294,7 +294,7 @@ pub fn upgradeWebSocket(
     spec: WebSocketUpgradeSpec,
 ) RequestError!transport.Connection {
     if (shard) |s| s.clearErrorCause();
-    validateRequestWireFields(spec.target, spec.extra_headers) catch |err|
+    validateRequestWireFields(spec.origin, spec.target, spec.extra_headers) catch |err|
         return captureErrorForShard(shard, err);
     if (spec.subprotocol) |proto| {
         if (containsCrLf(proto)) return captureErrorForShard(shard, error.InvalidHeaderValue);
@@ -485,16 +485,23 @@ pub const Client = struct {
             var list: std.ArrayList(u8) = .empty;
             errdefer list.deinit(allocator);
 
-            var chunk: [4096]u8 = undefined;
             while (true) {
-                var slices = [_][]u8{&chunk};
-                const n = body_reader.readVec(&slices) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    error.ReadFailed => return self.captureBodyError(err),
-                };
-                if (n == 0) break;
-                if (list.items.len + n > max_decoded_bytes) return error.HttpResourceLimit;
-                list.appendSlice(allocator, chunk[0..n]) catch return error.HttpResourceLimit;
+                const remaining = max_decoded_bytes - list.items.len;
+                if (remaining == 0) {
+                    _ = body_reader.takeByte() catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        error.ReadFailed => return self.captureBodyError(err),
+                    };
+                    return error.HttpResourceLimit;
+                }
+                const want = @min(remaining, 4096);
+                list.ensureUnusedCapacity(allocator, want) catch return error.HttpResourceLimit;
+                const spare = list.unusedCapacitySlice();
+                const cap = @min(spare.len, remaining);
+                const n = body_reader.readSliceShort(spare[0..cap]) catch |err|
+                    return self.captureBodyError(err);
+                list.items.len += n;
+                if (n < cap) break;
             }
             const len = list.items.len;
             const storage = list.allocatedSlice();
@@ -656,7 +663,7 @@ pub const Client = struct {
 
     pub fn request(self: *Client, spec: RequestSpec) RequestError!Response {
         self.clearLastErrorCause();
-        validateRequestWireFields(spec.target, spec.extra_headers) catch |err|
+        validateRequestWireFields(spec.origin, spec.target, spec.extra_headers) catch |err|
             return self.captureError(err);
 
         const head_lease = self.acquireHeadBuf() catch |err|
@@ -780,8 +787,11 @@ fn containsCrLf(bytes: []const u8) bool {
     return std.mem.indexOfAny(u8, bytes, "\r\n") != null;
 }
 
-fn validateRequestWireFields(request_target: []const u8, extra_headers: []const Header) !void {
-    if (containsCrLf(request_target) or std.mem.indexOfAny(u8, request_target, " \t") != null) {
+fn validateRequestWireFields(origin: Origin, request_target: []const u8, extra_headers: []const Header) !void {
+    if (!target_mod.isValidHost(origin.host) or origin.port == 0) {
+        return error.InvalidOrigin;
+    }
+    if (!target_mod.isValidRequestTarget(request_target)) {
         return error.InvalidRequestTarget;
     }
     for (extra_headers) |h| {

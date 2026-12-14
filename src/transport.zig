@@ -216,6 +216,14 @@ pub const SocketMeter = struct {
         return meter;
     }
 
+    pub fn clearReadError(self: *SocketMeter) void {
+        self.raw_reader.err = null;
+    }
+
+    pub fn clearWriteError(self: *SocketMeter) void {
+        self.raw_writer.err = null;
+    }
+
     pub fn classifyReadError(self: *const SocketMeter, err: anyerror) ClassifiedError {
         if (err == error.EndOfStream) return .{ .kind = .remote_closed, .cause = err };
         const cause: anyerror = if (err == error.ReadFailed)
@@ -433,13 +441,30 @@ pub const Connection = union(enum) {
     }
 
     pub fn clearErrors(self: Connection) void {
-        const m = self.meter();
-        m.raw_reader.err = null;
-        m.raw_writer.err = null;
+        self.clearReadError();
+        self.clearWriteError();
+    }
+
+    pub fn clearReadError(self: Connection) void {
+        self.meter().clearReadError();
+        switch (self) {
+            .plain => {},
+            .tls => |s| {
+                s.tls.read_err = null;
+                s.tls.alert = null;
+            },
+        }
+    }
+
+    pub fn clearWriteError(self: Connection) void {
+        self.meter().clearWriteError();
     }
 
     pub fn lastReadError(self: Connection) ?anyerror {
-        return self.meter().raw_reader.err;
+        return switch (self) {
+            .plain => |s| s.meter.raw_reader.err,
+            .tls => |s| s.tls.read_err orelse s.meter.raw_reader.err,
+        };
     }
 
     pub fn lastWriteError(self: Connection) ?anyerror {
@@ -447,7 +472,12 @@ pub const Connection = union(enum) {
     }
 
     pub fn classifyReadError(self: Connection, err: anyerror) ClassifiedError {
-        return self.meter().classifyReadError(err);
+        if (err == error.EndOfStream) return .{ .kind = .remote_closed, .cause = err };
+        const cause: anyerror = if (err == error.ReadFailed)
+            self.lastReadError() orelse err
+        else
+            err;
+        return SocketMeter.classifySocketCause(cause);
     }
 
     pub fn classifyWriteError(self: Connection, err: anyerror) ClassifiedError {
@@ -487,4 +517,27 @@ test "transport classifyError centralizes DNS, connect, TLS, timeout, and resour
     try std.testing.expectEqual(ErrorKind.timeout, classifyError(error.Timeout));
     try std.testing.expectEqual(ErrorKind.remote_closed, classifyError(error.EndOfStream));
     try std.testing.expectEqual(ErrorKind.resource_limit, classifyError(error.OutOfMemory));
+}
+
+test "Connection surfaces and clears TLS read_err independently of raw socket errors" {
+    var tls_state: Connection.TlsState = undefined;
+    tls_state.meter = undefined;
+    tls_state.meter.raw_reader.err = null;
+    tls_state.meter.raw_writer.err = null;
+    tls_state.tls.read_err = error.TlsBadRecordMac;
+    tls_state.tls.alert = null;
+
+    const conn: Connection = .{ .tls = &tls_state };
+    try std.testing.expectEqual(@as(?anyerror, error.TlsBadRecordMac), conn.lastReadError());
+    const classified = conn.classifyReadError(error.ReadFailed);
+    try std.testing.expectEqual(ErrorKind.tls, classified.kind);
+    try std.testing.expectEqual(error.TlsBadRecordMac, classified.cause);
+
+    conn.clearReadError();
+    try std.testing.expectEqual(@as(?anyerror, null), conn.lastReadError());
+
+    tls_state.meter.raw_reader.err = error.Timeout;
+    const timeout_classified = conn.classifyReadError(error.ReadFailed);
+    try std.testing.expectEqual(ErrorKind.timeout, timeout_classified.kind);
+    try std.testing.expectEqual(error.Timeout, timeout_classified.cause);
 }

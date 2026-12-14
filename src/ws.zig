@@ -109,6 +109,7 @@ pub const Session = struct {
         state: *telemetry.ProtocolState,
         options: ConnectOptions,
     ) Error!Session {
+        shard.clearErrorCause();
         const parsed = Target.parse(options.url) catch |err| {
             shard.noteErrorCause(error.WsProtocolFailed, err);
             return error.WsProtocolFailed;
@@ -128,6 +129,7 @@ pub const Session = struct {
         state: *telemetry.ProtocolState,
         options: TargetConnectOptions,
     ) Error!Session {
+        shard.clearErrorCause();
         if (options.max_message_size == 0 or options.max_message_size > limits.max_ws_message_bytes) {
             return error.WsResourceLimit;
         }
@@ -185,6 +187,7 @@ pub const Session = struct {
 
     pub fn receiveOptional(self: *Session) Error!?Message {
         const conn = try self.liveConn();
+        conn.clearReadError();
         self.rx_buf.clearRetainingCapacity();
 
         var active_kind: ?enum { text, binary } = null;
@@ -192,19 +195,11 @@ pub const Session = struct {
             var mid_frame = active_kind != null;
             const header = self.readFrameHeader(conn, &mid_frame) catch |err|
                 return self.handleReadError(conn, err, mid_frame);
-            if (header.rsv != 0 or header.masked) {
-                self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidFrameFlags);
-                self.retire(false);
-                return error.WsProtocolFailed;
-            }
+            if (header.rsv != 0 or header.masked) return self.failProtocol(error.InvalidFrameFlags);
 
             const is_control = (@backingInt(header.opcode) & 0x8) != 0;
             if (is_control) {
-                if (!header.fin or header.len > 125) {
-                    self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidControlFrame);
-                    self.retire(false);
-                    return error.WsProtocolFailed;
-                }
+                if (!header.fin or header.len > 125) return self.failProtocol(error.InvalidControlFrame);
                 var ctrl_buf: [125]u8 = undefined;
                 const ctrl_len: usize = @intCast(header.len);
                 if (ctrl_len > 0) {
@@ -219,51 +214,27 @@ pub const Session = struct {
                     },
                     .pong => continue,
                     .close => {
-                        if (!isValidClosePayload(ctrl_payload)) {
-                            self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidClosePayload);
-                            self.retire(false);
-                            return error.WsProtocolFailed;
-                        }
+                        if (!isValidClosePayload(ctrl_payload)) return self.failProtocol(error.InvalidClosePayload);
                         self.retire(true);
                         return null;
                     },
-                    else => {
-                        self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidOpcode);
-                        self.retire(false);
-                        return error.WsProtocolFailed;
-                    },
+                    else => return self.failProtocol(error.InvalidOpcode),
                 }
             }
 
             switch (header.opcode) {
                 .text => {
-                    if (active_kind != null) {
-                        self.shard.noteErrorCause(error.WsProtocolFailed, error.UnexpectedDataOpcode);
-                        self.retire(false);
-                        return error.WsProtocolFailed;
-                    }
+                    if (active_kind != null) return self.failProtocol(error.UnexpectedDataOpcode);
                     active_kind = .text;
                 },
                 .binary => {
-                    if (active_kind != null) {
-                        self.shard.noteErrorCause(error.WsProtocolFailed, error.UnexpectedDataOpcode);
-                        self.retire(false);
-                        return error.WsProtocolFailed;
-                    }
+                    if (active_kind != null) return self.failProtocol(error.UnexpectedDataOpcode);
                     active_kind = .binary;
                 },
                 .continuation => {
-                    if (active_kind == null) {
-                        self.shard.noteErrorCause(error.WsProtocolFailed, error.UnexpectedContinuation);
-                        self.retire(false);
-                        return error.WsProtocolFailed;
-                    }
+                    if (active_kind == null) return self.failProtocol(error.UnexpectedContinuation);
                 },
-                else => {
-                    self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidOpcode);
-                    self.retire(false);
-                    return error.WsProtocolFailed;
-                },
+                else => return self.failProtocol(error.InvalidOpcode),
             }
 
             const frame_len = std.math.cast(usize, header.len) orelse {
@@ -293,9 +264,7 @@ pub const Session = struct {
                 const payload = self.rx_buf.items;
                 const kind = active_kind.?;
                 if (kind == .text and !std.unicode.utf8ValidateSlice(payload)) {
-                    self.shard.noteErrorCause(error.WsProtocolFailed, error.InvalidUtf8);
-                    self.retire(false);
-                    return error.WsProtocolFailed;
+                    return self.failProtocol(error.InvalidUtf8);
                 }
                 self.shard.websocket.messages_received += 1;
                 self.shard.websocket.payload_bytes_received += payload.len;
@@ -459,11 +428,18 @@ pub const Session = struct {
         conn.flush() catch |err| return self.mapWriteError(conn, err);
     }
 
+    fn failProtocol(self: *Session, cause: anyerror) Error {
+        self.shard.noteErrorCause(error.WsProtocolFailed, cause);
+        self.retire(false);
+        return error.WsProtocolFailed;
+    }
+
     fn handleReadError(self: *Session, conn: transport.Connection, err: anyerror, mid_frame: bool) Error {
         const classified = conn.classifyReadError(err);
         const mapped: Error = switch (classified.kind) {
             .canceled => error.Canceled,
             .timeout => error.WsTimeout,
+            .tls => error.HttpTlsFailed,
             .remote_closed => if (err == error.EndOfStream) error.WsRemoteClosed else error.WsProtocolFailed,
             else => error.WsProtocolFailed,
         };

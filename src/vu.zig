@@ -22,7 +22,6 @@ pub const TransactionScope = struct {
         self.finished = true;
         self.vu._internal.tx_depth -= 1;
         self.vu._internal.shard.clearErrorCause();
-        self.vu._internal.last_recorded_error = null;
         self.vu._internal.shard.recordTransactionSuccess(
             self.name,
             Vu.elapsedUs(self.started_ns),
@@ -68,7 +67,6 @@ pub const Vu = struct {
         protocol_state: *telemetry.ProtocolState,
         prng: std.Random.DefaultPrng,
         tx_depth: u16 = 0,
-        last_recorded_error: ?anyerror = null,
     };
 
     id: u32,
@@ -139,7 +137,6 @@ pub const Vu = struct {
     /// top-level request counts or global latency histograms.
     pub fn begin(self: *Vu, name: []const u8) TransactionScope {
         self._internal.shard.clearErrorCause();
-        self._internal.last_recorded_error = null;
         const is_top_level = self._internal.tx_depth == 0;
         self._internal.tx_depth += 1;
         return .{
@@ -170,8 +167,8 @@ pub const Vu = struct {
             }
         }
 
-        const vu_first = comptime (fn_info.param_types[0] == *Vu or fn_info.param_types[0] == null);
-        const vu_second = comptime (!vu_first and fn_info.param_types.len >= 2 and fn_info.param_types[1] == *Vu);
+        const vu_second = comptime (fn_info.param_types.len >= 2 and fn_info.param_types[1] == *Vu);
+        const vu_first = comptime (!vu_second and (fn_info.param_types[0] == *Vu or fn_info.param_types[0] == null));
         comptime {
             if (!vu_first and !vu_second) {
                 @compileError("transaction function must take *swoop.Vu as its first or second parameter");
@@ -211,19 +208,16 @@ pub const Vu = struct {
         self.http.shard = shard;
         self._internal.prng = .init(seed);
         self._internal.tx_depth = 0;
-        self._internal.last_recorded_error = null;
+        shard.clearErrorCause();
     }
 
     pub fn resetIterationState(self: *Vu) void {
         self._internal.tx_depth = 0;
-        self._internal.last_recorded_error = null;
         self._internal.shard.clearErrorCause();
     }
 
     pub fn recordUnhandledError(self: *Vu, err: anyerror) bool {
-        const already_recorded = self._internal.last_recorded_error != null and
-            self._internal.last_recorded_error.? == err;
-        self._internal.last_recorded_error = null;
+        const already_recorded = self._internal.shard.consumeRecordedError(err);
         if (err == error.Canceled) {
             if (!already_recorded) self._internal.shard.recordCanceled();
             return true;
@@ -265,7 +259,7 @@ pub const Vu = struct {
                 is_top_level,
             );
         }
-        if (is_top_level) self._internal.last_recorded_error = err;
+        if (is_top_level) self._internal.shard.noteRecordedError(err);
     }
 
     fn nowNs() u64 {

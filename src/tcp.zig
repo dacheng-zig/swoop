@@ -49,7 +49,7 @@ pub const ConnectOptions = struct {
     }
 
     pub fn validate(self: ConnectOptions) Error!void {
-        if (self.host.len == 0 or self.port == 0) return error.TcpInvalidEndpoint;
+        if (!target_mod.isValidHost(self.host) or self.port == 0) return error.TcpInvalidEndpoint;
         if (self.read_buffer_size == 0 or
             self.write_buffer_size == 0 or
             self.read_buffer_size > limits.max_tcp_buffer_bytes or
@@ -167,7 +167,8 @@ pub fn StreamFramer(comptime Inner: type) type {
         const Self = @This();
 
         pub fn next(self: *Self) Error!?[]const u8 {
-            if (!self.stream.online) return error.TcpRemoteClosed;
+            if (self.stream.raw == null) return error.TcpRemoteClosed;
+            self.stream.meter.clearReadError();
             return self.inner.next() catch |err| return self.stream.normalizeReadError(err);
         }
     };
@@ -180,7 +181,6 @@ pub const Stream = struct {
     meter: transport.SocketMeter,
     shard: *telemetry.Shard,
     state: *telemetry.ProtocolState,
-    online: bool,
 
     pub fn connect(
         allocator: std.mem.Allocator,
@@ -188,6 +188,7 @@ pub const Stream = struct {
         state: *telemetry.ProtocolState,
         options: ConnectOptions,
     ) Error!Stream {
+        shard.clearErrorCause();
         try options.validate();
         const raw = transport.dialTcp(options.host, options.port, options.timeouts.connect) catch |err| {
             const mapped = mapConnectError(err);
@@ -212,7 +213,6 @@ pub const Stream = struct {
             .meter = .initTcp(raw, read_buf, write_buf, shard, options.timeouts),
             .shard = shard,
             .state = state,
-            .online = true,
         };
     }
 
@@ -249,16 +249,20 @@ pub const Stream = struct {
     }
 
     pub fn read(self: *Stream, dest: []u8) Error!usize {
-        if (!self.online) return error.TcpRemoteClosed;
+        if (self.raw == null) return error.TcpRemoteClosed;
         if (dest.len == 0) return 0;
-        var slices = [_][]u8{dest};
-        return self.meter.reader.readVec(&slices) catch |err| switch (err) {
-            error.EndOfStream => {
-                self.retire();
-                return error.TcpRemoteClosed;
-            },
-            error.ReadFailed => return self.normalizeReadFailure(),
-        };
+        self.meter.clearReadError();
+        while (true) {
+            var slices = [_][]u8{dest};
+            const n = self.meter.reader.readVec(&slices) catch |err| switch (err) {
+                error.EndOfStream => {
+                    self.retire();
+                    return error.TcpRemoteClosed;
+                },
+                error.ReadFailed => return self.normalizeReadFailure(),
+            };
+            if (n != 0) return n;
+        }
     }
 
     pub fn readAtLeast(self: *Stream, dest: []u8, minimum: usize) Error!usize {
@@ -269,12 +273,14 @@ pub const Stream = struct {
     }
 
     pub fn writeAll(self: *Stream, data: []const u8) Error!void {
-        if (!self.online) return error.TcpRemoteClosed;
+        if (self.raw == null) return error.TcpRemoteClosed;
+        self.meter.clearWriteError();
         self.meter.writer.writeAll(data) catch return self.normalizeWriteFailure();
     }
 
     pub fn flush(self: *Stream) Error!void {
-        if (!self.online) return error.TcpRemoteClosed;
+        if (self.raw == null) return error.TcpRemoteClosed;
+        self.meter.clearWriteError();
         self.meter.writer.flush() catch return self.normalizeWriteFailure();
     }
 
@@ -305,10 +311,6 @@ pub const Stream = struct {
     }
 
     pub fn close(self: *Stream) void {
-        if (self.raw) |raw| {
-            raw.close();
-            self.raw = null;
-        }
         self.retire();
         if (self.buffer_storage) |storage| {
             self.allocator.free(storage);
@@ -343,8 +345,9 @@ pub const Stream = struct {
     }
 
     fn retire(self: *Stream) void {
-        if (!self.online) return;
-        self.online = false;
+        const raw = self.raw orelse return;
+        self.raw = null;
+        raw.close();
         self.shard.tcp.connections_closed += 1;
         self.state.tcpClosed();
     }

@@ -31,8 +31,12 @@ pub fn LogHistogram(comptime sub_bucket_bits: u6, comptime CountT: type) type {
 
         pub fn record(self: *Self, value_us: u64) void {
             const bounded = @min(value_us, highest_trackable_us);
+            self.recordPrecomputed(indexFor(bounded), value_us);
+        }
+
+        pub fn recordPrecomputed(self: *Self, bucket_index: u16, value_us: u64) void {
             if (value_us > highest_trackable_us) self.overflow_count += 1;
-            self.recordIndex(indexFor(bounded), value_us);
+            self.recordIndex(bucket_index, value_us);
         }
 
         pub fn recordIndex(self: *Self, bucket_index: u16, value_us: u64) void {
@@ -43,8 +47,7 @@ pub fn LogHistogram(comptime sub_bucket_bits: u6, comptime CountT: type) type {
         /// Records an observation using an already-computed `HdrHistogram` bucket
         /// index, avoiding redundant `log2_int` work on the hot path.
         pub fn recordFromHdrIndex(self: *Self, hdr_index: u16, value_us: u64) void {
-            if (value_us > highest_trackable_us) self.overflow_count += 1;
-            self.recordIndex(convertFromHdrIndex(hdr_index), value_us);
+            self.recordPrecomputed(convertFromHdrIndex(hdr_index), value_us);
         }
 
         pub fn reset(self: *Self) void {
