@@ -30,7 +30,7 @@ pub fn delta(before: Snapshot, after: Snapshot) Snapshot {
 }
 
 fn supportsRusage() bool {
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .dragonfly,
         .freebsd,
         .netbsd,
@@ -59,7 +59,7 @@ fn timevalNs(value: anytype) u64 {
 fn maxRssBytes(value: anytype) ?u64 {
     if (value < 0) return null;
     const rss: u64 = @intCast(value);
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => rss,
         else => rss * 1024,
     };

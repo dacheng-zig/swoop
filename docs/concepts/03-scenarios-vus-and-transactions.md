@@ -1,6 +1,6 @@
 # 场景、VU 与事务
 
-在 `swoop` 中，场景是普通 Zig 类型，不是由解释器加载的脚本。它必须声明 `pub const options: swoop.Options` 和 `pub fn run(vu: *swoop.Vu) !void`；缺少任何一个会在编译期被 [src/runtime.zig](../../src/runtime.zig) 拒绝。
+在 `swoop` 中，场景是普通 Zig 类型或有状态场景实例（值/指针），不是由解释器加载的脚本。使用 `swoop.run` / `swoop.runMain` 时需声明 `pub const options: swoop.Options`；使用 `swoop.runWithOptions` / `swoop.runMainWithOptions` 时无需声明 `options`。每个场景必须实现 `pub fn run(vu: *swoop.Vu) !void` 或方法 `pub fn run(self: *const Self, vu: *swoop.Vu) !void`（若声明了可选的 `pub const VuState`，则增加 `*VuState` 参数），缺少会在编译期被 [src/engine.zig](../../src/engine.zig) 拒绝。
 
 ```zig
 const Scenario = struct {
@@ -14,7 +14,7 @@ const Scenario = struct {
 
 ## VU：一次迭代的本地上下文
 
-虚拟用户（VU）是执行场景的逻辑用户，不等同于操作系统线程。当前运行时借助 zio 协程并发运行它们。`Vu` 的定义在 [src/vu.zig](../../src/vu.zig)，其中包含：稳定 ID 和迭代计数、确定性伪随机数生成器、一个 VU 独有的 HTTP client、当前指标分片、检查与 JSON 上下文。
+虚拟用户（VU）是执行场景的逻辑用户，不等同于操作系统线程。当前运行时借助 zio 协程并发运行它们。`Vu` 的定义在 [src/vu.zig](../../src/vu.zig)，其中包含：稳定 ID 和迭代计数、确定性伪随机数生成器、一个 VU 独有的 HTTP client、当前指标分片，以及统一入口 `vu.http`、`vu.connectWs`、`vu.connectTcp`、`vu.begin` 与 `vu.transaction`。
 
 同一闭环 VU 可跨相邻阶段保留协议状态；开环 VU 则从有限池中被一轮轮借用。不要在 VU 之间悄悄共享可变状态；共享状态需要由场景显式同步，否则压测结果会混入场景自身的竞争。
 
@@ -30,7 +30,7 @@ const Scenario = struct {
 
 ## 检查（check）与业务失败
 
-`vu.check.status`、`header`、`bodyEqual`、`bodyContains` 定义于 [src/check.zig](../../src/check.zig)。检查失败返回 Zig error；若它发生在事务内，就成为 `check` 类错误和事务失败。HTTP 200 并不自动等于业务成功，反过来也不要把业务断言放在事务外而失去可观测性。
+`response.expectStatus`、`response.expectHeader`、`body.expectEqual`、`body.expectContains` 直接定义于 [src/http.zig](../../src/http.zig) 的 `Response` 与 `OwnedBody` 上。检查失败返回 Zig error；若它发生在事务内，就成为 `check` 类错误和事务失败。HTTP 200 并不自动等于业务成功，反过来也不要把业务断言放在事务外而失去可观测性。
 
 ## 最小设计原则
 

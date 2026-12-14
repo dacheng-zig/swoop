@@ -21,7 +21,7 @@
 
 ## swoop 的可信性约定
 
-`swoop` 在 [src/runtime.zig](../../src/runtime.zig) 和 [src/metrics.zig](../../src/metrics.zig) 中把这些量写入 `RunResult`、每阶段 `StageMetrics` 和最终 `Report`：
+`swoop` 在 [src/engine.zig](../../src/engine.zig)、[src/telemetry.zig](../../src/telemetry.zig) 和 [src/report.zig](../../src/report.zig) 中把这些量写入每阶段 `StageMetrics` 和最终 `Report`：
 
 - 开环报告 `planned_starts`、`actual_starts`、`late_starts`、`dropped_starts`，不会把未启动的工作算作成功。
 - 场景返回错误会成为失败；被运行时取消则单列为取消。事务错误还会保留分类和有限数量的样本。

@@ -1,6 +1,6 @@
 # 负载模型、阶段与饱和
 
-负载模型定义“何时开始工作”，并不只是一个并发数。`swoop.Plan` 是一组顺序执行的 `Stage`，每个阶段要么是闭环 VU，要么是开环固定到达率，见 [src/runtime.zig](../../src/runtime.zig)。
+负载模型定义“何时开始工作”，并不只是一个并发数。`swoop.Plan` 是一组顺序执行的 `Stage`，每个阶段要么是闭环 VU，要么是开环固定到达率，见 [src/engine.zig](../../src/engine.zig)。
 
 ## 闭环：固定在线用户
 
@@ -8,7 +8,7 @@
 
 它适合模拟有限数量的用户各自串行执行会话，也适合观察“系统变慢时用户实际能完成多少操作”。场景若需要思考时间，应显式调用 `zio.sleep`；框架没有隐式 think time。
 
-相邻且 VU 数不变的闭环阶段会复用 VU 与其协议状态。这使 warmup 建立的 HTTP keep-alive 连接能继续被 measured 阶段使用；若 VU 数改变，运行时会重建它们。
+相邻且并发数不变的同类型阶段（闭环 `vus` 或开环 `max_vus`）会复用 VU 与其协议状态。这使 warmup 建立的 HTTP keep-alive 连接能继续被 measured 阶段使用；若并发数或模型改变，运行时会重建它们。
 
 ## 开环：固定到达率
 
@@ -29,7 +29,7 @@
 - `.drop`：本次启动记为 `dropped_starts`，不执行；适合严格保持时间窗口、明确暴露无法交付的速率。
 - `.start_late`：等待一个 VU，再记录 queue delay 和 `late_starts`；若等到阶段结束仍不能启动，则剩余工作计为丢弃。
 
-即使能取得 VU，只要实际启动晚于计划时间就会记为迟到；若延迟达到至少一个计划间隔，或发生丢弃/等待，阶段会标记 `generator_saturated`。这表示压测端的调度或 `max_vus` 无法按要求交付负载，不能直接解释为 target 饱和。
+当调度延迟超过迟到容忍度（`max(interval, 1ms)`）时记为迟到；若发生丢弃/等待，或持续滞后达到饱和阈值（`max(interval, 10ms)`），阶段会标记 `generator_saturated`。这表示压测端的调度或 `max_vus` 无法按要求交付负载，不能直接解释为 target 饱和。
 
 ## warmup 与 measured
 

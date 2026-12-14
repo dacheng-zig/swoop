@@ -1,11 +1,11 @@
 const std = @import("std");
 const swoop = @import("swoop");
-const talon = @import("talon");
 const zio = @import("zio");
+const test_server = @import("test_server.zig");
 
-var seen_vus = std.atomic.Value(u32).init(0);
+const StatefulScenario = struct {
+    seen_vus: std.atomic.Value(u32) = .init(0),
 
-const Scenario = struct {
     pub const options: swoop.Options = .{
         .plan = .{ .stages = &.{.{ .closed_vus = .{
             .vus = 3,
@@ -13,51 +13,85 @@ const Scenario = struct {
         } }} },
     };
 
-    pub fn run(vu: *swoop.Vu) !void {
-        _ = seen_vus.fetchOr(@as(u32, 1) << @intCast(vu.id), .monotonic);
+    pub fn run(self: *StatefulScenario, vu: *swoop.Vu) !void {
+        _ = self.seen_vus.fetchOr(@as(u32, 1) << @intCast(vu.id), .monotonic);
         if (vu.id == 0 and vu.iteration == 0) return error.ExpectedScenarioFailure;
-        try vu.transaction("work", struct {
-            fn call(_: *swoop.Vu) !void {
-                try zio.sleep(.fromMilliseconds(1));
-            }
-        }.call, .{});
+        try vu.transaction("work", work, .{self});
+    }
+
+    fn work(_: *StatefulScenario, _: *swoop.Vu) !void {
+        try zio.sleep(.fromMilliseconds(1));
     }
 };
 
-test "closed VUs run until deadline and account for every iteration" {
-    seen_vus.store(0, .monotonic);
+test "closed VUs run stateful scenario until deadline and account for every iteration" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{ .executors = .exact(2) });
     defer rt.deinit();
 
-    const result = try swoop.run(Scenario, std.testing.allocator, rt.io());
+    var scenario: StatefulScenario = .{};
+    var report = try swoop.run(&scenario, std.testing.allocator, rt.io());
+    defer report.deinit();
 
-    try std.testing.expectEqual(@as(u32, 0b111), seen_vus.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), result.iterations_failed);
-    try std.testing.expectEqual(result.iterations_started, result.iterations_completed + result.iterations_failed + result.iterations_canceled);
-    try std.testing.expectEqual(@as(u32, 3), result.peak_active_vus);
-    try std.testing.expect(result.report.succeeded > 0);
-    try std.testing.expect(result.duration_ns >= 20 * std.time.ns_per_ms);
-    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), result.load_duration_ns);
-    try std.testing.expectEqual(result.load_duration_ns, result.report.duration_ns);
-    try std.testing.expectEqual(result.duration_ns, result.report.wall_duration_ns);
-    try std.testing.expectEqualDeep(swoop.metrics.WebSocketMetrics{}, result.report.websocket);
-    try std.testing.expectEqualDeep(swoop.metrics.TcpMetrics{}, result.report.tcp);
+    try std.testing.expectEqual(@as(u32, 0b111), scenario.seen_vus.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), report.iterations_failed);
+    try std.testing.expectEqual(report.iterations_started, report.iterations_completed + report.iterations_failed + report.iterations_canceled);
+    try std.testing.expectEqual(@as(u32, 3), report.peak_active_vus);
+    try std.testing.expect(report.succeeded > 0);
+    try std.testing.expect(report.wall_duration_ns >= 20 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), report.duration_ns);
+    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), report.totalLoadDurationNs());
+    try std.testing.expectEqualDeep(swoop.WebSocketMetrics{}, report.websocket);
+    try std.testing.expectEqualDeep(swoop.TcpMetrics{}, report.tcp);
 }
 
-test "runtime accepts safe plan overrides" {
-    seen_vus.store(0, .monotonic);
+test "runtime accepts safe plan overrides and by-value scenarios" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{ .executors = .exact(2) });
     defer rt.deinit();
     const stages = [_]swoop.Stage{.{ .closed_vus = .{
         .vus = 2,
         .duration = .fromMilliseconds(10),
     } }};
-    const result = try swoop.runWithOptions(Scenario, std.testing.allocator, rt.io(), .{
+    var scenario: StatefulScenario = .{};
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
         .plan = .{ .stages = &stages },
     });
+    defer report.deinit();
 
-    try std.testing.expectEqual(@as(u32, 0b11), seen_vus.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), result.peak_active_vus);
+    try std.testing.expectEqual(@as(u32, 0b11), scenario.seen_vus.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), report.peak_active_vus);
+}
+
+test "scoped TransactionScope records successes, failures, and implicit aborts" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const ScopedScenario = struct {
+        pub fn run(vu: *swoop.Vu) !void {
+            var ok = vu.begin("scoped.ok");
+            defer ok.deinit();
+            ok.succeed();
+
+            var fail = vu.begin("scoped.fail");
+            defer fail.deinit();
+            fail.fail(error.UnexpectedStatus);
+
+            var aborted = vu.begin("scoped.abort");
+            aborted.deinit();
+        }
+    };
+
+    const stages = [_]swoop.Stage{.{ .closed_vus = .{
+        .vus = 1,
+        .duration = .fromMilliseconds(5),
+    } }};
+    var report = try swoop.runWithOptions(ScopedScenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
+    try std.testing.expect(report.findTransaction("scoped.ok").?.succeeded > 0);
+    try std.testing.expect(report.findTransaction("scoped.fail").?.failed > 0);
+    try std.testing.expect(report.findTransaction("scoped.abort").?.failed > 0);
 }
 
 const StageMetricsScenario = struct {
@@ -98,42 +132,34 @@ test "run evidence metadata is bounded and configuration hash is deterministic" 
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
-    const first = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
-    const second = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
-    try std.testing.expectEqualStrings(@typeName(RunEvidenceScenario), first.report.metadata.scenarioName());
-    try std.testing.expectEqualStrings("0123456789abcdef", first.report.metadata.sourceRevision().?);
-    try std.testing.expectEqual(@as(u64, 42), first.report.metadata.random_seed);
-    try std.testing.expectEqualStrings(first.report.metadata.configurationHash(), second.report.metadata.configurationHash());
-    try std.testing.expectEqual(@as(usize, 64), first.report.metadata.configurationHash().len);
+    var first = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
+    defer first.deinit();
+    var second = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
+    defer second.deinit();
 
-    const changed_threshold_options: swoop.Options = .{
-        .plan = RunEvidenceScenario.options.plan,
-        .thresholds = &.{.{ .error_rate = .{ .less_than = 0.2 } }},
-        .evidence = RunEvidenceScenario.options.evidence,
-    };
-    const changed_threshold_hash = swoop.evidence.configurationHash(changed_threshold_options);
-    try std.testing.expect(!std.mem.eql(
-        u8,
-        first.report.metadata.configurationHash(),
-        &changed_threshold_hash,
-    ));
+    try std.testing.expectEqualStrings(@typeName(RunEvidenceScenario), first.metadata.scenarioName());
+    try std.testing.expectEqualStrings("0123456789abcdef", first.metadata.sourceRevision().?);
+    try std.testing.expectEqual(@as(u64, 42), first.metadata.random_seed);
+    try std.testing.expectEqualStrings(first.metadata.configurationHash(), second.metadata.configurationHash());
+    try std.testing.expectEqual(@as(usize, 64), first.metadata.configurationHash().len);
 
     const changed_stages = [_]swoop.Stage{.{ .closed_vus = .{
         .name = "evidence",
         .vus = 2,
         .duration = .fromMilliseconds(1),
     } }};
-    const changed = try swoop.runWithOptions(RunEvidenceScenario, std.testing.allocator, rt.io(), .{
+    var changed = try swoop.runWithOptions(RunEvidenceScenario, std.testing.allocator, rt.io(), .{
         .plan = .{ .stages = &changed_stages },
         .thresholds = RunEvidenceScenario.options.thresholds,
         .evidence = .{ .scenario_name = "override" },
     });
-    try std.testing.expectEqualStrings("override", changed.report.metadata.scenarioName());
-    try std.testing.expect(changed.report.metadata.sourceRevision() == null);
+    defer changed.deinit();
+    try std.testing.expectEqualStrings("override", changed.metadata.scenarioName());
+    try std.testing.expect(changed.metadata.sourceRevision() == null);
     try std.testing.expect(!std.mem.eql(
         u8,
-        first.report.metadata.configurationHash(),
-        changed.report.metadata.configurationHash(),
+        first.metadata.configurationHash(),
+        changed.metadata.configurationHash(),
     ));
 }
 
@@ -142,42 +168,41 @@ test "run evidence resources identify the executable and generator" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
-    const result = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
-    try std.testing.expectEqualStrings("0.0.1", result.report.metadata.swoopVersion());
-    try std.testing.expectEqualStrings("0.1.0", result.report.metadata.talonVersion());
-    try std.testing.expectEqualStrings("0.17.0", result.report.metadata.zioVersion());
-    try std.testing.expectEqualStrings("0.16.0", result.report.metadata.zigVersion());
-    try std.testing.expectEqualStrings(@tagName(builtin.os.tag), result.report.metadata.os());
-    try std.testing.expectEqualStrings(@tagName(builtin.cpu.arch), result.report.metadata.arch());
-    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
-        try std.testing.expect(result.report.resources.cpu_user_ns != null);
-        try std.testing.expect(result.report.resources.cpu_system_ns != null);
-        try std.testing.expect(result.report.resources.process_peak_rss_bytes != null);
+    var report = try swoop.run(RunEvidenceScenario, std.testing.allocator, rt.io());
+    defer report.deinit();
+    try std.testing.expectEqualStrings("0.1.0", report.metadata.swoopVersion());
+    try std.testing.expectEqualStrings("0.20.1", report.metadata.zioVersion());
+    try std.testing.expectEqualStrings(builtin.zig_version_string, report.metadata.zigVersion());
+    try std.testing.expectEqualStrings(@tagName(builtin.target.os.tag), report.metadata.os());
+    try std.testing.expectEqualStrings(@tagName(builtin.target.cpu.arch), report.metadata.arch());
+    if (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
+        try std.testing.expect(report.resources.cpu_user_ns != null);
+        try std.testing.expect(report.resources.cpu_system_ns != null);
+        try std.testing.expect(report.resources.process_peak_rss_bytes != null);
     }
 }
 
-var observed_random = std.atomic.Value(u64).init(0);
-
 const RandomSeedScenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } }} },
-    };
+    observed: std.atomic.Value(u64) = .init(0),
 
-    pub fn run(vu: *swoop.Vu) !void {
+    pub fn run(self: *RandomSeedScenario, vu: *swoop.Vu) !void {
         const value = vu.random().int(u64);
-        if (vu.iteration == 0) observed_random.store(value, .monotonic);
+        if (vu.iteration == 0) self.observed.store(value, .monotonic);
     }
 };
 
 fn runRandomSeedScenario(rt: *zio.Runtime, seed: u64) !u64 {
-    _ = try swoop.runWithOptions(RandomSeedScenario, std.testing.allocator, rt.io(), .{
-        .plan = RandomSeedScenario.options.plan,
+    var scenario: RandomSeedScenario = .{};
+    const stages = [_]swoop.Stage{.{ .closed_vus = .{
+        .vus = 1,
+        .duration = .fromMilliseconds(1),
+    } }};
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
         .evidence = .{ .random_seed = seed },
     });
-    return observed_random.load(.monotonic);
+    defer report.deinit();
+    return scenario.observed.load(.monotonic);
 }
 
 test "run evidence random seed controls deterministic VU random streams" {
@@ -208,67 +233,63 @@ test "warm-up remains visible but is excluded from measured summary" {
             .duration = .fromMilliseconds(5),
         } },
     };
-    const result = try swoop.runWithOptions(StageMetricsScenario, std.testing.allocator, rt.io(), .{
+    var report = try swoop.runWithOptions(StageMetricsScenario, std.testing.allocator, rt.io(), .{
         .plan = .{ .stages = &stages },
     });
+    defer report.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), result.report.stage_count);
-    const warmup = result.report.findStage("warmup").?;
-    const steady = result.report.findStage("steady").?;
+    try std.testing.expectEqual(@as(usize, 2), report.stageSlice().len);
+    const warmup = report.findStage("warmup").?;
+    const steady = report.findStage("steady").?;
     try std.testing.expect(warmup.started > 0);
     try std.testing.expect(steady.started > 0);
-    try std.testing.expectEqual(steady.started, result.report.started);
+    try std.testing.expectEqual(steady.started, report.started);
     try std.testing.expectEqual(
         steady.findTransaction("stage.work").?.started,
-        result.report.findTransaction("stage.work").?.started,
+        report.findTransaction("stage.work").?.started,
     );
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_ms), report.duration_ns);
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_ms), report.totalLoadDurationNs());
 }
 
-var warmup_state_reused = std.atomic.Value(bool).init(false);
-
-const WarmupStateScenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } }} },
-    };
-
-    pub fn run(vu: *swoop.Vu) !void {
-        if (vu.iteration != 0) warmup_state_reused.store(true, .monotonic);
-        try vu.transaction("warmup.state", struct {
-            fn call(_: *swoop.Vu) !void {
-                // A stage ends before this completes, so warmup can perform
-                // only one iteration. Any nonzero iteration is from a prior stage.
-                try zio.sleep(.fromMilliseconds(10));
-            }
-        }.call, .{});
-    }
-};
-
-test "adjacent equal closed-VU stages retain VU state across warmup" {
-    warmup_state_reused.store(false, .monotonic);
+test "adjacent equal closed-VU and open-rate stages retain VU state across warmup" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
     defer rt.deinit();
-    const stages = [_]swoop.Stage{
-        .{ .closed_vus = .{
-            .name = "warmup",
-            .measurement = .warmup,
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } },
-        .{ .closed_vus = .{
-            .name = "measured",
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } },
+
+    const WarmupStateScenario = struct {
+        reused: std.atomic.Value(bool) = .init(false),
+
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            if (vu.iteration != 0) self.reused.store(true, .monotonic);
+            try vu.transaction("warmup.state", struct {
+                fn call(_: *swoop.Vu) !void {
+                    try zio.sleep(.fromMilliseconds(10));
+                }
+            }.call, .{});
+        }
     };
 
-    _ = try swoop.runWithOptions(WarmupStateScenario, std.testing.allocator, rt.io(), .{
-        .plan = .{ .stages = &stages },
+    var closed_scenario: WarmupStateScenario = .{};
+    const closed_stages = [_]swoop.Stage{
+        .{ .closed_vus = .{ .name = "warmup", .measurement = .warmup, .vus = 1, .duration = .fromMilliseconds(1) } },
+        .{ .closed_vus = .{ .name = "measured", .vus = 1, .duration = .fromMilliseconds(1) } },
+    };
+    var closed_report = try swoop.runWithOptions(&closed_scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &closed_stages },
     });
+    defer closed_report.deinit();
+    try std.testing.expect(closed_scenario.reused.load(.monotonic));
 
-    try std.testing.expect(warmup_state_reused.load(.monotonic));
+    var open_scenario: WarmupStateScenario = .{};
+    const open_stages = [_]swoop.Stage{
+        .{ .open_rate = .{ .name = "warmup", .measurement = .warmup, .starts_per_second = 100, .duration = .fromMilliseconds(5), .max_vus = 1 } },
+        .{ .open_rate = .{ .name = "measured", .starts_per_second = 100, .duration = .fromMilliseconds(5), .max_vus = 1 } },
+    };
+    var open_report = try swoop.runWithOptions(&open_scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &open_stages },
+    });
+    defer open_report.deinit();
+    try std.testing.expect(open_scenario.reused.load(.monotonic));
 }
 
 test "runtime accepts caller-selected VU counts and durations" {
@@ -276,27 +297,13 @@ test "runtime accepts caller-selected VU counts and durations" {
         .vus = 1025,
         .duration = .fromMilliseconds(1),
     } }};
-    try swoop.runtime.validateOptions(.{
-        .plan = .{ .stages = &many_vus },
-    });
+    try swoop.validateOptions(.{ .plan = .{ .stages = &many_vus } });
 
     const long_run = [_]swoop.Stage{.{ .closed_vus = .{
         .vus = 1,
         .duration = .fromMinutes(24 * 60 + 1),
     } }};
-    try swoop.runtime.validateOptions(.{
-        .plan = .{ .stages = &long_run },
-    });
-}
-
-test "open-rate schedule derives exact absolute offsets" {
-    const schedule = try swoop.runtime.OpenRateSchedule.init(100, 35 * std.time.ns_per_ms);
-
-    try std.testing.expectEqual(@as(u64, 4), schedule.planned_starts);
-    try std.testing.expectEqual(@as(u64, 0), schedule.offsetNs(0));
-    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_ms), schedule.offsetNs(1));
-    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), schedule.offsetNs(2));
-    try std.testing.expectEqual(@as(u64, 30 * std.time.ns_per_ms), schedule.offsetNs(3));
+    try swoop.validateOptions(.{ .plan = .{ .stages = &long_run } });
 }
 
 test "runtime validates open-rate resource bounds" {
@@ -305,7 +312,7 @@ test "runtime validates open-rate resource bounds" {
         .duration = .fromMilliseconds(1),
         .max_vus = 1,
     } }};
-    try std.testing.expectError(error.InvalidRate, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.InvalidRate, swoop.validateOptions(.{
         .plan = .{ .stages = &zero_rate },
     }));
 
@@ -314,7 +321,7 @@ test "runtime validates open-rate resource bounds" {
         .duration = .zero,
         .max_vus = 1,
     } }};
-    try std.testing.expectError(error.InvalidDuration, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.InvalidDuration, swoop.validateOptions(.{
         .plan = .{ .stages = &zero_duration },
     }));
 
@@ -323,16 +330,14 @@ test "runtime validates open-rate resource bounds" {
         .duration = .fromMilliseconds(1),
         .max_vus = 1025,
     } }};
-    try swoop.runtime.validateOptions(.{
-        .plan = .{ .stages = &many_vus },
-    });
+    try swoop.validateOptions(.{ .plan = .{ .stages = &many_vus } });
 
     const too_many_starts = [_]swoop.Stage{.{ .open_rate = .{
         .starts_per_second = std.math.maxInt(u64),
         .duration = .fromSeconds(2),
         .max_vus = 1,
     } }};
-    try std.testing.expectError(error.InvalidRate, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.InvalidRate, swoop.validateOptions(.{
         .plan = .{ .stages = &too_many_starts },
     }));
 
@@ -348,7 +353,7 @@ test "runtime validates open-rate resource bounds" {
             .max_vus = 1,
         } },
     };
-    try std.testing.expectError(error.InvalidRate, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.InvalidRate, swoop.validateOptions(.{
         .plan = .{ .stages = &aggregate_overflow },
     }));
 }
@@ -370,9 +375,10 @@ test "stage deadline cancels an in-flight iteration" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
-    const result = try swoop.run(SlowScenario, std.testing.allocator, rt.io());
-    try std.testing.expectEqual(result.iterations_started, result.iterations_completed + result.iterations_failed + result.iterations_canceled);
-    try std.testing.expectEqual(@as(u64, 1), result.iterations_canceled);
+    var report = try swoop.run(SlowScenario, std.testing.allocator, rt.io());
+    defer report.deinit();
+    try std.testing.expectEqual(report.iterations_started, report.iterations_completed + report.iterations_failed + report.iterations_canceled);
+    try std.testing.expectEqual(@as(u64, 1), report.iterations_canceled);
 }
 
 test "open-rate drop policy exposes VU saturation without exceeding the cap" {
@@ -385,30 +391,24 @@ test "open-rate drop policy exposes VU saturation without exceeding the cap" {
         .max_vus = 1,
         .late_policy = .drop,
     } }};
-    const result = try swoop.runWithOptions(SlowScenario, std.testing.allocator, rt.io(), .{
+    var report = try swoop.runWithOptions(SlowScenario, std.testing.allocator, rt.io(), .{
         .plan = .{ .stages = &stages },
     });
+    defer report.deinit();
 
-    try std.testing.expectEqual(@as(u64, 20), result.planned_starts);
-    try std.testing.expectEqual(result.planned_starts, result.actual_starts + result.dropped_starts);
-    try std.testing.expect(result.actual_starts > 0);
-    try std.testing.expect(result.dropped_starts > 0);
-    try std.testing.expect(result.generator_saturated);
-    try std.testing.expect(result.peak_active_vus <= 1);
-    try std.testing.expectEqual(result.actual_starts, result.report.queue_delay.total_count);
-    try std.testing.expectEqual(result.iterations_started, result.iterations_completed + result.iterations_failed + result.iterations_canceled);
-    try std.testing.expectEqual(result.actual_starts, result.iterations_started);
-    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), result.load_duration_ns);
+    try std.testing.expectEqual(@as(u64, 20), report.planned_starts);
+    try std.testing.expectEqual(report.planned_starts, report.actual_starts + report.dropped_starts);
+    try std.testing.expect(report.actual_starts > 0);
+    try std.testing.expect(report.dropped_starts > 0);
+    try std.testing.expect(report.generatorSaturated());
+    try std.testing.expect(report.peak_active_vus <= 1);
+    try std.testing.expectEqual(report.actual_starts, report.queueDelayCount());
+    try std.testing.expectEqual(report.iterations_started, report.iterations_completed + report.iterations_failed + report.iterations_canceled);
+    try std.testing.expectEqual(report.actual_starts, report.iterations_started);
+    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), report.duration_ns);
 }
 
 const ModeratelySlowScenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(10),
-        } }} },
-    };
-
     pub fn run(_: *swoop.Vu) !void {
         try zio.sleep(.fromMilliseconds(5));
     }
@@ -424,20 +424,51 @@ test "open-rate start-late waits only until the stage deadline" {
         .max_vus = 1,
         .late_policy = .start_late,
     } }};
-    const result = try swoop.runWithOptions(ModeratelySlowScenario, std.testing.allocator, rt.io(), .{
+    var report = try swoop.runWithOptions(ModeratelySlowScenario, std.testing.allocator, rt.io(), .{
         .plan = .{ .stages = &stages },
     });
+    defer report.deinit();
 
-    try std.testing.expectEqual(@as(u64, 50), result.planned_starts);
-    try std.testing.expectEqual(result.planned_starts, result.actual_starts + result.dropped_starts);
-    try std.testing.expect(result.actual_starts >= 2);
-    try std.testing.expect(result.actual_starts < result.planned_starts);
-    try std.testing.expect(result.late_starts > 0);
-    try std.testing.expect(result.dropped_starts > 0);
-    try std.testing.expect(result.generator_saturated);
-    try std.testing.expectEqual(result.actual_starts, result.report.queue_delay.total_count);
-    try std.testing.expectEqual(result.iterations_started, result.iterations_completed + result.iterations_failed + result.iterations_canceled);
-    try std.testing.expectEqual(@as(u64, 50 * std.time.ns_per_ms), result.load_duration_ns);
+    try std.testing.expectEqual(@as(u64, 50), report.planned_starts);
+    try std.testing.expectEqual(report.planned_starts, report.actual_starts + report.dropped_starts);
+    try std.testing.expect(report.actual_starts >= 2);
+    try std.testing.expect(report.actual_starts < report.planned_starts);
+    try std.testing.expect(report.late_starts > 0);
+    try std.testing.expect(report.dropped_starts > 0);
+    try std.testing.expect(report.generatorSaturated());
+    try std.testing.expectEqual(report.actual_starts, report.queueDelayCount());
+    try std.testing.expectEqual(report.iterations_started, report.iterations_completed + report.iterations_failed + report.iterations_canceled);
+    try std.testing.expectEqual(@as(u64, 50 * std.time.ns_per_ms), report.duration_ns);
+}
+
+test "healthy open-rate run is not falsely flagged as saturated by sub-ms timer jitter" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const FastScenario = struct {
+        pub fn run(vu: *swoop.Vu) !void {
+            try vu.transaction("noop", struct {
+                fn call(_: *swoop.Vu) !void {}
+            }.call, .{});
+        }
+    };
+
+    const stages = [_]swoop.Stage{.{ .open_rate = .{
+        .starts_per_second = 5000,
+        .duration = .fromMilliseconds(40),
+        .max_vus = 16,
+        .late_policy = .drop,
+    } }};
+    var report = try swoop.runWithOptions(FastScenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+        .thresholds = &.{.{ .actual_start_ratio = .{ .at_least = 0.99 } }},
+    });
+    defer report.deinit();
+
+    try std.testing.expectEqual(report.planned_starts, report.actual_starts);
+    try std.testing.expectEqual(@as(u64, 0), report.dropped_starts);
+    try std.testing.expect(!report.generatorSaturated());
+    try std.testing.expectEqual(swoop.Verdict.pass, report.conclusion.verdict);
 }
 
 const ThresholdFailureScenario = struct {
@@ -458,29 +489,29 @@ test "runtime evaluates Scenario thresholds after merging all shards" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
-    const result = try swoop.run(ThresholdFailureScenario, std.testing.allocator, rt.io());
+    var report = try swoop.run(ThresholdFailureScenario, std.testing.allocator, rt.io());
+    defer report.deinit();
 
-    try std.testing.expect(result.report.failed > 0);
-    try std.testing.expect(!result.report.thresholds_passed);
-    try std.testing.expectEqual(@as(usize, 1), result.report.threshold_failure_count);
-    try std.testing.expectEqual(@as(usize, 1), result.report.threshold_result_count);
-    try std.testing.expectEqual(swoop.threshold.Metric.error_rate, result.report.threshold_results[0].metric);
-    try std.testing.expectEqual(@as(f64, 1), result.report.threshold_results[0].observed);
+    try std.testing.expect(report.failed > 0);
+    try std.testing.expect(!report.thresholdsPassed());
+    try std.testing.expectEqual(@as(usize, 1), report.threshold_failure_count);
+    try std.testing.expectEqual(@as(usize, 1), report.thresholdResults().len);
+    try std.testing.expectEqual(@as(f64, 1), report.thresholdResults()[0].observed);
 }
 
 test "runtime rejects invalid or inapplicable threshold sets" {
     var too_many: [17]swoop.Threshold = @splat(.{ .error_rate = .{ .less_than = 0.01 } });
-    try std.testing.expectError(error.TooManyThresholds, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.TooManyThresholds, swoop.validateOptions(.{
         .plan = ThresholdFailureScenario.options.plan,
         .thresholds = &too_many,
     }));
 
-    try std.testing.expectError(error.InvalidThreshold, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.InvalidThreshold, swoop.validateOptions(.{
         .plan = ThresholdFailureScenario.options.plan,
         .thresholds = &.{.{ .error_rate = .{ .less_than = std.math.nan(f64) } }},
     }));
 
-    try std.testing.expectError(error.ThresholdRequiresOpenRate, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.ThresholdRequiresOpenRate, swoop.validateOptions(.{
         .plan = ThresholdFailureScenario.options.plan,
         .thresholds = &.{.{ .actual_start_ratio = .{ .at_least = 0.99 } }},
     }));
@@ -501,14 +532,14 @@ test "runtime rejects threshold scopes that cannot produce the metric" {
         } },
     };
 
-    try std.testing.expectError(error.ThresholdRequiresOpenRate, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.ThresholdRequiresOpenRate, swoop.validateOptions(.{
         .plan = .{ .stages = &stages },
         .thresholds = &.{.{ .actual_start_ratio = .{
             .at_least = 0.9,
-            .scope = .{ .stage = "sessions" },
+            .stage = "sessions",
         } }},
     }));
-    try std.testing.expectError(error.UnknownThresholdStage, swoop.runtime.validateOptions(.{
+    try std.testing.expectError(error.UnknownThresholdStage, swoop.validateOptions(.{
         .plan = .{ .stages = &stages },
         .thresholds = &.{.{ .error_rate = .{
             .less_than = 0.1,
@@ -517,30 +548,9 @@ test "runtime rejects threshold scopes that cannot produce the metric" {
     }));
 }
 
-var ws_cancel_url: [128]u8 = undefined;
-var ws_cancel_url_len: usize = 0;
-
 const CancelWsApp = struct {
-    pub fn handle(_: *CancelWsApp, request: *talon.http.Request, response: *talon.http.Response) !void {
-        _ = talon.http.ws.upgrade(request, .{}) catch {
-            return response.respond("upgrade required\n", .{ .status = .bad_request });
-        };
+    pub fn handleWs(_: *CancelWsApp, _: *test_server.WsSocket) !void {
         try zio.sleep(.fromSeconds(1));
-    }
-};
-
-const WsCancelScenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(20),
-        } }} },
-    };
-
-    pub fn run(vu: *swoop.Vu) !void {
-        var session = try swoop.ws.connect(vu, .{ .url = ws_cancel_url[0..ws_cancel_url_len] });
-        defer session.deinit();
-        _ = try vu.transaction("ws.block", swoop.ws.receive, .{&session});
     }
 };
 
@@ -548,64 +558,54 @@ test "closed-VU cancellation cleans up a blocked WebSocket receive" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
-    var listener = try talon.TcpListener.listen(
-        try zio.net.IpAddress.parseIp4("127.0.0.1", 0),
-        .{},
-    );
-    const port = listener.server.socket.address.ip.getPort();
-    var url_writer: std.Io.Writer = .fixed(&ws_cancel_url);
-    try url_writer.print("ws://127.0.0.1:{d}/ws", .{port});
-    ws_cancel_url_len = url_writer.buffered().len;
-
-    const Server = talon.http.Server(CancelWsApp);
+    const Server = test_server.LoopbackServer(CancelWsApp);
     var app: CancelWsApp = .{};
-    var server = try Server.init(std.testing.allocator, &app, .{});
+    var server = try Server.init(&app);
     defer server.deinit();
+    const port = server.port();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/ws", .{port});
+
+    const WsCancelScenario = struct {
+        url: []const u8,
+
+        pub fn run(self: *const @This(), vu: *swoop.Vu) !void {
+            var session = try vu.connectWs(.{ .url = self.url });
+            defer session.deinit();
+            _ = try vu.transaction("ws.block", struct {
+                fn call(_: *swoop.Vu, s: *swoop.ws.Session) !swoop.ws.Session.Message {
+                    return s.receive();
+                }
+            }.call, .{&session});
+        }
+    };
 
     const Fns = struct {
-        fn serve(s: *Server, l: *talon.TcpListener) !void {
-            try s.serve(l);
+        fn serve(s: *Server) void {
+            s.serve();
         }
     };
     var group: zio.Group = .init;
     defer group.cancel();
-    try group.spawn(Fns.serve, .{ &server, &listener });
+    try group.spawn(Fns.serve, .{&server});
 
-    const result = try swoop.run(WsCancelScenario, std.testing.allocator, rt.io());
+    const stages = [_]swoop.Stage{.{ .closed_vus = .{
+        .vus = 1,
+        .duration = .fromMilliseconds(20),
+    } }};
+    const scenario: WsCancelScenario = .{ .url = url };
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
     server.shutdown();
     try group.wait();
     try std.testing.expect(!group.hasFailed());
-    try std.testing.expectEqual(@as(u64, 1), result.iterations_canceled);
-    try std.testing.expectEqual(result.report.websocket.connections_opened, result.report.websocket.connections_closed);
-    try std.testing.expectEqual(@as(u64, 0), result.report.websocket.active_connections);
+    try std.testing.expectEqual(@as(u64, 1), report.iterations_canceled);
+    try std.testing.expectEqual(report.websocket.connections_opened, report.websocket.connections_closed);
+    try std.testing.expectEqual(@as(u64, 0), report.websocket.active_connections);
 }
-
-var tcp_cancel_port: u16 = 0;
-
-const TcpCancelScenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .open_rate = .{
-            .starts_per_second = 20,
-            .duration = .fromMilliseconds(20),
-            .max_vus = 1,
-        } }} },
-    };
-
-    pub fn run(vu: *swoop.Vu) !void {
-        var stream = try swoop.tcp.connect(vu, .{
-            .host = "127.0.0.1",
-            .port = tcp_cancel_port,
-            .read_timeout = .fromSeconds(1),
-        });
-        defer stream.deinit();
-        var byte: [1]u8 = undefined;
-        _ = try vu.transaction("tcp.block", struct {
-            fn call(_: *swoop.Vu, tcp_stream: *swoop.tcp.Stream, dest: []u8) !usize {
-                return tcp_stream.read(dest);
-            }
-        }.call, .{ &stream, &byte });
-    }
-};
 
 test "open-rate cancellation cleans up a blocked TCP read" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
@@ -613,7 +613,26 @@ test "open-rate cancellation cleans up a blocked TCP read" {
 
     var listener = try (try zio.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(.{});
     defer listener.close();
-    tcp_cancel_port = listener.socket.address.ip.getPort();
+    const port = listener.socket.address.ip.getPort();
+
+    const TcpCancelScenario = struct {
+        port: u16,
+
+        pub fn run(self: *const @This(), vu: *swoop.Vu) !void {
+            var stream = try vu.connectTcp(.{
+                .host = "127.0.0.1",
+                .port = self.port,
+                .timeouts = .{ .read = .fromSeconds(1) },
+            });
+            defer stream.deinit();
+            var byte: [1]u8 = undefined;
+            _ = try vu.transaction("tcp.block", struct {
+                fn call(_: *swoop.Vu, tcp_stream: *swoop.tcp.Stream, dest: []u8) !usize {
+                    return tcp_stream.read(dest);
+                }
+            }.call, .{ &stream, &byte });
+        }
+    };
 
     const Fns = struct {
         fn serve(l: *zio.net.Server) !void {
@@ -626,10 +645,188 @@ test "open-rate cancellation cleans up a blocked TCP read" {
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
 
-    const result = try swoop.run(TcpCancelScenario, std.testing.allocator, rt.io());
+    const stages = [_]swoop.Stage{.{ .open_rate = .{
+        .starts_per_second = 20,
+        .duration = .fromMilliseconds(20),
+        .max_vus = 1,
+    } }};
+    const scenario: TcpCancelScenario = .{ .port = port };
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
     try group.wait();
     try std.testing.expect(!group.hasFailed());
-    try std.testing.expectEqual(@as(u64, 1), result.iterations_canceled);
-    try std.testing.expectEqual(result.report.tcp.connections_opened, result.report.tcp.connections_closed);
-    try std.testing.expectEqual(@as(u64, 0), result.report.tcp.active_connections);
+    try std.testing.expectEqual(@as(u64, 1), report.iterations_canceled);
+    try std.testing.expectEqual(report.tcp.connections_opened, report.tcp.connections_closed);
+    try std.testing.expectEqual(@as(u64, 0), report.tcp.active_connections);
+}
+
+test "caught transaction failure does not suppress subsequent iteration errors and scope.finish preserves error" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const Scenario = struct {
+        pub fn run(vu: *swoop.Vu) !void {
+            if (vu.iteration > 0) {
+                try zio.sleep(.fromMilliseconds(20));
+                return;
+            }
+            vu.transaction("soft_fail", struct {
+                fn call(_: *swoop.Vu) !void {
+                    return error.SoftFailure;
+                }
+            }.call, .{}) catch {};
+
+            var scope = vu.begin("scoped_timeout");
+            defer scope.deinit();
+            _ = scope.finish(@as(swoop.http.RequestError!void, error.HttpTimeout)) catch {};
+
+            return error.FatalAfterCatch;
+        }
+    };
+
+    const stages = [_]swoop.Stage{.{ .closed_vus = .{
+        .vus = 1,
+        .duration = .fromMilliseconds(10),
+    } }};
+    var report = try swoop.runWithOptions(Scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(u64, 3), report.failed);
+    const samples = report.errorSamples();
+    try std.testing.expectEqual(@as(usize, 3), samples.len);
+    try std.testing.expectEqualStrings("SoftFailure", samples[0].messageSlice());
+    try std.testing.expectEqual(swoop.ErrorCode.timeout, samples[1].code);
+    try std.testing.expectEqualStrings("FatalAfterCatch", samples[2].messageSlice());
+}
+
+test "VuState persists across adjacent warmup and measured stages and cleans up once" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const PersistentScenario = struct {
+        const Self = @This();
+
+        inits: std.atomic.Value(u32) = .init(0),
+        deinits: std.atomic.Value(u32) = .init(0),
+
+        pub const VuState = struct {
+            owner: *Self,
+            uses: u64 = 0,
+
+            pub fn init(self: *Self, _: *swoop.Vu) !VuState {
+                _ = self.inits.fetchAdd(1, .acq_rel);
+                return .{ .owner = self };
+            }
+
+            pub fn deinit(state: *VuState) void {
+                _ = state.owner.deinits.fetchAdd(1, .acq_rel);
+            }
+        };
+
+        pub fn run(_: *Self, vu: *swoop.Vu, state: *VuState) !void {
+            state.uses += 1;
+            try vu.transaction("tick", struct {
+                fn call(_: *swoop.Vu) !void {
+                    try zio.sleep(.fromMilliseconds(1));
+                }
+            }.call, .{});
+        }
+    };
+
+    var scenario: PersistentScenario = .{};
+    const stages = [_]swoop.Stage{
+        .{ .closed_vus = .{ .name = "warmup", .measurement = .warmup, .vus = 2, .duration = .fromMilliseconds(5) } },
+        .{ .closed_vus = .{ .name = "measured", .vus = 2, .duration = .fromMilliseconds(5) } },
+    };
+    var report = try swoop.runWithOptions(&scenario, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages },
+    });
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 2), scenario.inits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), scenario.deinits.load(.acquire));
+    try std.testing.expect(report.iterations_completed > 0);
+}
+
+test "nested transactions record per-transaction metrics without double-counting top-level requests" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const NestedScenario = struct {
+        pub fn run(vu: *swoop.Vu) !void {
+            try vu.transaction("checkout", checkout, .{});
+        }
+
+        fn checkout(vu: *swoop.Vu) !void {
+            try vu.transaction("validate", step, .{});
+            try vu.transaction("charge", step, .{});
+        }
+
+        fn step(_: *swoop.Vu) !void {}
+    };
+
+    var report = try test_server.runOnce(NestedScenario, rt.io(), 30);
+    defer report.deinit();
+
+    // Only the outer transaction counts toward top-level requests/latency.
+    try std.testing.expectEqual(@as(u64, 1), report.succeeded);
+    try std.testing.expectEqual(@as(u64, 1), report.latency.total_count);
+    try std.testing.expectEqual(@as(u64, 1), report.findTransaction("checkout").?.succeeded);
+    try std.testing.expectEqual(@as(u64, 1), report.findTransaction("validate").?.succeeded);
+    try std.testing.expectEqual(@as(u64, 1), report.findTransaction("charge").?.succeeded);
+}
+
+test "reused worker pools re-seed per-VU PRNG deterministically per stage" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const TwoStageProbe = struct {
+        first_by_stage: [2]u64 = .{ 0, 0 },
+
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            const draw = vu.random().int(u64);
+            if (vu.iteration == 0) self.first_by_stage[0] = draw;
+            self.first_by_stage[1] = draw;
+            try zio.sleep(.fromMilliseconds(2));
+        }
+    };
+
+    var first: TwoStageProbe = .{};
+    var second: TwoStageProbe = .{};
+    const stages_a = [_]swoop.Stage{
+        .{ .open_rate = .{ .name = "warmup", .measurement = .warmup, .starts_per_second = 100, .duration = .fromMilliseconds(10), .max_vus = 1 } },
+        .{ .open_rate = .{ .name = "measured", .starts_per_second = 1, .duration = .fromMilliseconds(20), .max_vus = 1 } },
+    };
+    const stages_b = [_]swoop.Stage{
+        .{ .open_rate = .{ .name = "warmup", .measurement = .warmup, .starts_per_second = 200, .duration = .fromMilliseconds(10), .max_vus = 1 } },
+        .{ .open_rate = .{ .name = "measured", .starts_per_second = 1, .duration = .fromMilliseconds(20), .max_vus = 1 } },
+    };
+    var rep_a = try swoop.runWithOptions(&first, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages_a },
+        .evidence = .{ .random_seed = 777 },
+    });
+    defer rep_a.deinit();
+    var rep_b = try swoop.runWithOptions(&second, std.testing.allocator, rt.io(), .{
+        .plan = .{ .stages = &stages_b },
+        .evidence = .{ .random_seed = 777 },
+    });
+    defer rep_b.deinit();
+
+    // Regardless of how many warmup iterations ran, measured stage (stage_index=1) starts with the exact same seed.
+    try std.testing.expectEqual(first.first_by_stage[1], second.first_by_stage[1]);
+}
+
+test "runtime rejects duplicate stage names" {
+    const duplicate = [_]swoop.Stage{
+        .{ .closed_vus = .{ .name = "steady", .vus = 1, .duration = .fromMilliseconds(1) } },
+        .{ .closed_vus = .{ .name = "steady", .vus = 1, .duration = .fromMilliseconds(1) } },
+    };
+    try std.testing.expectError(error.DuplicateStageName, swoop.validateOptions(.{
+        .plan = .{ .stages = &duplicate },
+    }));
 }

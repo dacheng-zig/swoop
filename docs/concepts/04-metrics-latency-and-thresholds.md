@@ -1,6 +1,6 @@
 # 指标、延迟与阈值
 
-指标的用途是回答“发生了什么”，阈值的用途是把预先约定的通过条件变成机器可判定的结果。二者都在 [src/metrics.zig](../../src/metrics.zig) 与 [src/threshold.zig](../../src/threshold.zig) 中实现。
+指标的用途是回答“发生了什么”，阈值的用途是把预先约定的通过条件变成机器可判定的结果。它们在 [src/histogram.zig](../../src/histogram.zig)、[src/telemetry.zig](../../src/telemetry.zig)、[src/report.zig](../../src/report.zig)、[src/format.zig](../../src/format.zig) 与 [src/threshold.zig](../../src/threshold.zig) 中实现。
 
 ## 延迟与分位数
 
@@ -24,7 +24,7 @@
 
 WebSocket 记录连接开闭、活动/峰值连接、收发消息与 payload 字节、ping 和重连结果。TCP 记录连接开闭、活动/峰值连接以及实际读写字节。`ProtocolState` 负责把并发活动数和阶段峰值汇入报告。
 
-若某些操作只能得知成功但无法可靠得知字节数，`byte_metrics_complete` 会变为 false；不要把不完整字节计数用于带宽结论。
+HTTP/WS/TCP 的底层 socket 均经过 [src/transport.zig](../../src/transport.zig) 的 `SocketMeter` 计量，报告直接累加真实收发线速字节并在文本报告中输出 `Transfer/sec`。
 
 ## 阈值
 

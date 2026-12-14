@@ -3,9 +3,6 @@ const swoop = @import("swoop");
 const cli = @import("cli.zig");
 const workload = @import("workload.zig");
 
-var host: []const u8 = "";
-var port: u16 = 0;
-var payload: []const u8 = "";
 const payload_bytes: usize = 32;
 const connect_timeout_ms: u64 = 10_000;
 const read_timeout_ms: u64 = 30_000;
@@ -26,50 +23,39 @@ fn validateTarget(target: []const u8) !void {
 }
 
 const Scenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } }} },
-    };
+    host: []const u8,
+    port: u16,
+    payload: []const u8,
 
-    fn sendFrame(_: *swoop.Vu, stream: *swoop.tcp.Stream, header: *const [4]u8) !void {
-        try stream.writeAll(header);
-        try stream.writeAll(payload);
-        try stream.flush();
+    pub fn run(self: *const Scenario, vu: *swoop.Vu) !void {
+        try vu.transaction("tcp.round_trip", roundTrip, .{self});
     }
 
-    fn receiveFrame(_: *swoop.Vu, stream: *swoop.tcp.Stream, response: []u8) !void {
-        var header: [4]u8 = undefined;
-        _ = try stream.readAtLeast(&header, header.len);
-        if (std.mem.readInt(u32, &header, .big) != payload.len) return error.UnexpectedResponse;
-        _ = try stream.readAtLeast(response, response.len);
-        if (!std.mem.eql(u8, response, payload)) return error.UnexpectedResponse;
-    }
-
-    fn roundTrip(vu: *swoop.Vu) !void {
-        var stream = try swoop.tcp.connect(vu, @as(
-            swoop.tcp.ConnectOptions,
-            .{
-                .host = host,
-                .port = port,
-                .connect_timeout = .fromMilliseconds(connect_timeout_ms),
-                .read_timeout = .fromMilliseconds(read_timeout_ms),
-                .write_timeout = .fromMilliseconds(write_timeout_ms),
+    fn roundTrip(self: *const Scenario, vu: *swoop.Vu) !void {
+        var stream = try vu.connectTcp(.{
+            .host = self.host,
+            .port = self.port,
+            .timeouts = .{
+                .connect = .fromMilliseconds(connect_timeout_ms),
+                .read = .fromMilliseconds(read_timeout_ms),
+                .write = .fromMilliseconds(write_timeout_ms),
             },
-        ));
+        });
         defer stream.deinit();
 
-        const response = vu.environment.allocator.alloc(u8, payload.len) catch return error.TcpResourceLimit;
-        defer vu.environment.allocator.free(response);
         var header: [4]u8 = undefined;
-        std.mem.writeInt(u32, &header, @intCast(payload.len), .big);
-        try sendFrame(vu, &stream, &header);
-        try receiveFrame(vu, &stream, response);
-    }
+        std.mem.writeInt(u32, &header, @intCast(self.payload.len), .big);
+        try stream.writeAll(&header);
+        try stream.writeAll(self.payload);
+        try stream.flush();
 
-    pub fn run(vu: *swoop.Vu) !void {
-        try vu.transaction("tcp.round_trip", roundTrip, .{});
+        var reply_header: [4]u8 = undefined;
+        _ = try stream.readAtLeast(&reply_header, reply_header.len);
+        if (std.mem.readInt(u32, &reply_header, .big) != self.payload.len) return error.UnexpectedResponse;
+
+        var response: [payload_bytes]u8 = undefined;
+        _ = try stream.readAtLeast(&response, self.payload.len);
+        if (!std.mem.eql(u8, response[0..self.payload.len], self.payload)) return error.UnexpectedResponse;
     }
 };
 
@@ -82,21 +68,23 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const target = try swoop.tcp.Target.parse(config.target);
-    host = target.host;
-    port = target.port;
-    const payload_storage = try init.arena.allocator().alloc(u8, payload_bytes);
-    for (payload_storage, 0..) |*byte, index| byte.* = @intCast(index % 251);
-    payload = payload_storage;
+    var payload: [payload_bytes]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    const scenario: Scenario = .{
+        .host = target.host,
+        .port = target.port,
+        .payload = &payload,
+    };
 
     var stages: [2]swoop.Stage = undefined;
     var thresholds: [3]swoop.Threshold = undefined;
     const options = workload.options(spec, config, &stages, &thresholds);
-    return swoop.runScenarioMainWithOptions(Scenario, init, options);
+    return swoop.runMainWithOptions(&scenario, init, options, config.runnerOptions());
 }
 
 test "TCP client accepts a positional target and both load models" {
     const defaults = (try cli.parse(&.{ "client", "tcp://load.example.test:443" }, validateTarget, spec)).?;
-    try std.testing.expectEqual(@as(?u32, 10), defaults.vus);
+    try std.testing.expectEqual(@as(u32, 10), defaults.load.closed_vus);
     try std.testing.expectEqual(@as(u64, 10_000), defaults.duration_ms);
 
     const config = (try cli.parse(&.{
@@ -106,7 +94,7 @@ test "TCP client accepts a positional target and both load models" {
         "tcp://load.example.test:443",
     }, validateTarget, spec)).?;
     try std.testing.expectEqualStrings("tcp://load.example.test:443", config.target);
-    try std.testing.expectEqual(@as(?u32, 2), config.vus);
+    try std.testing.expectEqual(@as(u32, 2), config.load.closed_vus);
     try std.testing.expectError(
         error.MissingTarget,
         cli.parse(&.{ "client", "--rate", "10" }, validateTarget, spec),

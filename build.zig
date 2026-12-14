@@ -1,11 +1,12 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 pub const ScenarioBuildOptions = struct {
     swoop_module: *std.Build.Module,
     name: []const u8,
     root_source_file: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 };
 
 pub const AddedScenario = struct {
@@ -30,7 +31,7 @@ pub fn addScenario(b: *std.Build, options: ScenarioBuildOptions) AddedScenario {
     const install = b.addInstallArtifact(executable, .{});
     const run = b.addRunArtifact(executable);
     run.step.dependOn(&install.step);
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     const run_step = b.step(
         b.fmt("run-{s}", .{options.name}),
         b.fmt("Run the {s} Swoop scenario", .{options.name}),
@@ -51,23 +52,16 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const talon_dep = b.dependency("talon", .{
-        .target = target,
-        .optimize = optimize,
-    });
 
-    // Configure the library module once; executables below import this same module.
     const swoop_build_options = b.addOptions();
-    swoop_build_options.addOption([]const u8, "swoop_version", "0.0.1");
-    swoop_build_options.addOption([]const u8, "talon_version", "0.1.0");
-    swoop_build_options.addOption([]const u8, "zio_version", "0.17.0");
+    swoop_build_options.addOption([]const u8, "swoop_version", manifest.version);
+    swoop_build_options.addOption([]const u8, "zio_version", comptime extractVersionFromUrl(manifest.dependencies.zio.url));
 
     const swoop_mod = b.addModule("swoop", .{
         .root_source_file = b.path("src/swoop.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "talon", .module = talon_dep.module("talon") },
             .{ .name = "zio", .module = zio_dep.module("zio") },
         },
     });
@@ -93,7 +87,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
-        server_module.addImport("talon", talon_dep.module("talon"));
+        server_module.addImport("swoop", swoop_mod);
         server_module.addImport("zio", zio_dep.module("zio"));
         const bench_server = b.addExecutable(.{
             .name = b.fmt("{s}-server", .{protocol}),
@@ -114,6 +108,9 @@ pub fn build(b: *std.Build) void {
     });
     benchmarks_step.dependOn(&b.addInstallArtifact(ws_message_client, .{}).step);
 
+    const unit_tests = b.addTest(.{
+        .root_module = swoop_mod,
+    });
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/all.zig"),
@@ -121,16 +118,19 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "swoop", .module = swoop_mod },
-                .{ .name = "talon", .module = talon_dep.module("talon") },
                 .{ .name = "zio", .module = zio_dep.module("zio") },
             },
         }),
     });
     if (b.option([]const u8, "test-filter", "Only compile tests whose names contain this text")) |filter| {
-        tests.filters = b.allocator.dupe([]const u8, &.{filter}) catch @panic("out of memory");
+        const filters = b.allocator.dupe([]const u8, &.{filter}) catch @panic("out of memory");
+        unit_tests.filters = filters;
+        tests.filters = filters;
     }
+    const run_unit_tests = b.addRunArtifact(unit_tests);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit and integration tests");
+    test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_tests.step);
 
     const benchmark_client_tests = b.addTest(.{
@@ -141,8 +141,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "swoop", .module = swoop_mod }},
         }),
     });
-    const run_benchmark_client_tests = b.addRunArtifact(benchmark_client_tests);
-    test_step.dependOn(&run_benchmark_client_tests.step);
+    test_step.dependOn(&b.addRunArtifact(benchmark_client_tests).step);
 
     for ([_][]const u8{ "http", "ws", "ws_message", "tcp" }) |protocol| {
         const benchmark_client_test = b.addTest(.{
@@ -155,4 +154,18 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(benchmark_client_test).step);
     }
+
+    const fmt_check = b.addFmt(.{
+        .paths = b.pathList(&.{ "build.zig", "src", "tests", "bench" }),
+        .check = true,
+    });
+    const fmt_step = b.step("fmt-check", "Verify Zig source formatting");
+    fmt_step.dependOn(&fmt_check.step);
+}
+
+fn extractVersionFromUrl(comptime url: []const u8) []const u8 {
+    const marker = "/v";
+    const start = (std.mem.lastIndexOf(u8, url, marker) orelse return "unknown") + marker.len;
+    const end = std.mem.indexOfPos(u8, url, start, ".tar.gz") orelse url.len;
+    return url[start..end];
 }

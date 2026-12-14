@@ -3,9 +3,6 @@ const swoop = @import("swoop");
 const cli = @import("cli.zig");
 const workload = @import("workload.zig");
 
-var target_origin: swoop.http.Origin = undefined;
-var request_target: []const u8 = "";
-
 const spec: workload.Spec = .{
     .executable = "swoop-http",
     .scenario_name = "http-benchmark",
@@ -17,22 +14,18 @@ const spec: workload.Spec = .{
 };
 
 const Scenario = struct {
-    pub const options: swoop.Options = .{
-        .plan = .{ .stages = &.{.{ .closed_vus = .{
-            .vus = 1,
-            .duration = .fromMilliseconds(1),
-        } }} },
-    };
+    origin: swoop.http.Origin,
+    target: []const u8,
 
-    pub fn run(vu: *swoop.Vu) !void {
-        try vu.transaction("http.get", struct {
-            fn call(v: *swoop.Vu) !void {
-                var response = try v.http.get(target_origin, request_target);
-                defer response.deinit();
-                try v.check.status(&response, 200);
-                _ = try response.finish();
-            }
-        }.call, .{});
+    pub fn run(self: *const Scenario, vu: *swoop.Vu) !void {
+        try vu.transaction("http.get", fetch, .{self});
+    }
+
+    fn fetch(self: *const Scenario, vu: *swoop.Vu) !void {
+        var response = try vu.http.get(self.origin, self.target);
+        defer response.deinit();
+        try response.expectStatus(200);
+        _ = try response.drain();
     }
 };
 
@@ -49,30 +42,25 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const target = swoop.http.Target.parse(config.target) catch return error.InvalidTarget;
-    target_origin = .{
-        .scheme = switch (target.scheme) {
-            .http => .http,
-            .https => .https,
-        },
-        .host = target.host,
-        .port = target.port,
+    const scenario: Scenario = .{
+        .origin = target.origin(),
+        .target = target.request_target,
     };
-    request_target = target.request_target;
 
     var stages: [2]swoop.Stage = undefined;
     var thresholds: [3]swoop.Threshold = undefined;
     const options = workload.options(spec, config, &stages, &thresholds);
-    return swoop.runScenarioMainWithOptions(Scenario, init, options);
+    return swoop.runMainWithOptions(&scenario, init, options, config.runnerOptions());
 }
 
 test "HTTP client accepts a positional target and both load models" {
     const defaults = (try cli.parse(&.{ "client", "https://load.example.test/health" }, validateTarget, spec)).?;
-    try std.testing.expectEqual(@as(?u32, 10), defaults.vus);
+    try std.testing.expectEqual(@as(u32, 10), defaults.load.closed_vus);
     try std.testing.expectEqual(@as(u64, 10_000), defaults.duration_ms);
 
     const config = (try cli.parse(&.{ "client", "--vus", "2", "https://load.example.test/health" }, validateTarget, spec)).?;
     try std.testing.expectEqualStrings("https://load.example.test/health", config.target);
-    try std.testing.expectEqual(@as(?u32, 2), config.vus);
+    try std.testing.expectEqual(@as(u32, 2), config.load.closed_vus);
     try std.testing.expectError(error.MissingTarget, cli.parse(&.{ "client", "--rate", "10" }, validateTarget, spec));
     try std.testing.expectError(
         error.UnknownArgument,

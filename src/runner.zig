@@ -1,88 +1,139 @@
+//! CLI runner entrypoint: parses `--format` and `--executors`, boots `zio`,
+//! executes a scenario, writes the report, and maps threshold results to exit code.
+
 const std = @import("std");
 const zio = @import("zio");
-const metrics = @import("metrics.zig");
-const runtime = @import("runtime.zig");
+const report_mod = @import("report.zig");
+const format_mod = @import("format.zig");
+const engine = @import("engine.zig");
 
-fn exitCode(report: *const metrics.Report) u8 {
-    return if (report.thresholds_passed) 0 else 2;
+pub const OutputFormat = enum {
+    text,
+    json,
+};
+
+pub const Executors = @FieldType(zio.RuntimeOptions, "executors");
+
+pub const Options = struct {
+    output_format: OutputFormat = .text,
+    executors: Executors = .exact(1),
+};
+
+fn exitCode(rep: *const report_mod.Report) u8 {
+    return if (rep.thresholdsPassed()) 0 else 2;
 }
 
-pub fn runScenarioMain(comptime Scenario: type, init: std.process.Init) !u8 {
-    return runScenarioMainWithOptions(Scenario, init, Scenario.options);
-}
+/// Runs a scenario from `main`, using its declared `pub const options` (and
+/// optional `pub const runner_options`) with strict CLI overrides for
+/// `--format` and `--executors`. Unknown flags return `error.UnknownArgument`.
+pub fn runMain(scenario: anytype, init: std.process.Init) !u8 {
+    const resolved_options = engine.defaultOptionsFor(scenario);
+    const ScenarioT = if (@TypeOf(scenario) == type) scenario else engine.ScenarioType(@TypeOf(scenario));
+    var runner_options: Options = if (@hasDecl(ScenarioT, "runner_options"))
+        ScenarioT.runner_options
+    else
+        .{};
 
-pub fn runScenarioMainWithOptions(
-    comptime Scenario: type,
-    init: std.process.Init,
-    options: runtime.Options,
-) !u8 {
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
     const args: []const []const u8 = @ptrCast(raw_args);
-    var resolved_options = options;
-    resolved_options.output_format = try parseOutputFormat(args, options.output_format);
+    try applyCliOverrides(args, &runner_options);
+    return runMainWithOptions(scenario, init, resolved_options, runner_options);
+}
 
-    const zio_runtime = try zio.Runtime.init(init.gpa, .{});
+/// Runs a scenario from `main` using caller-supplied `options` and
+/// `runner_options` directly (without re-scanning CLI arguments).
+pub fn runMainWithOptions(
+    scenario: anytype,
+    init: std.process.Init,
+    options: engine.Options,
+    runner_options: Options,
+) !u8 {
+    const zio_runtime = try zio.Runtime.init(init.gpa, .{
+        .executors = runner_options.executors,
+    });
     defer zio_runtime.deinit();
 
-    const result = try runtime.runWithOptions(Scenario, init.gpa, zio_runtime.io(), resolved_options);
+    var rep = try engine.runWithOptions(scenario, init.gpa, zio_runtime.io(), options);
+    defer rep.deinit();
+
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buffer);
-    try writeReport(&result.report, resolved_options.output_format, &stdout.interface);
+    try writeReport(&rep, runner_options.output_format, &stdout.interface);
     try stdout.interface.flush();
-    return exitCode(&result.report);
+    return exitCode(&rep);
 }
 
-fn parseOutputFormat(args: []const []const u8, default: runtime.OutputFormat) !runtime.OutputFormat {
-    var format = default;
+pub fn parseExecutors(value: []const u8) !Executors {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    const count = std.fmt.parseInt(u8, value, 10) catch return error.InvalidExecutors;
+    if (count == 0 or count > 64) return error.InvalidExecutors;
+    return .exact(count);
+}
+
+fn applyCliOverrides(args: []const []const u8, options: *Options) !void {
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
-        if (!std.mem.eql(u8, args[index], "--format")) continue;
-        index += 1;
-        if (index == args.len) return error.MissingArgumentValue;
-        format = std.meta.stringToEnum(runtime.OutputFormat, args[index]) orelse
-            return error.InvalidOutputFormat;
+        if (std.mem.eql(u8, args[index], "--format")) {
+            index += 1;
+            if (index == args.len) return error.MissingArgumentValue;
+            options.output_format = std.meta.stringToEnum(OutputFormat, args[index]) orelse
+                return error.InvalidOutputFormat;
+        } else if (std.mem.eql(u8, args[index], "--executors")) {
+            index += 1;
+            if (index == args.len) return error.MissingArgumentValue;
+            options.executors = try parseExecutors(args[index]);
+        } else {
+            return error.UnknownArgument;
+        }
     }
-    return format;
 }
 
-fn writeReport(report: *const metrics.Report, format: runtime.OutputFormat, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    switch (format) {
-        .text => try report.writeText(writer),
-        .json => try report.writeJson(writer),
+fn writeReport(rep: *const report_mod.Report, output_format: OutputFormat, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (output_format) {
+        .text => try format_mod.writeText(rep, writer),
+        .json => try format_mod.writeJson(rep, writer),
     }
 }
 
 test "runner maps threshold decisions to a dedicated exit status" {
-    var report: metrics.Report = .{};
-    try std.testing.expectEqual(@as(u8, 0), exitCode(&report));
+    var rep: report_mod.Report = .init(std.testing.allocator);
+    defer rep.deinit();
+    try std.testing.expectEqual(@as(u8, 0), exitCode(&rep));
 
-    report.thresholds_passed = false;
-    try std.testing.expectEqual(@as(u8, 2), exitCode(&report));
+    rep.conclusion.thresholds_passed = false;
+    try std.testing.expectEqual(@as(u8, 2), exitCode(&rep));
 }
 
 test "runner selects text by default and JSON when requested" {
-    var report: metrics.Report = .{};
+    var rep: report_mod.Report = .init(std.testing.allocator);
+    defer rep.deinit();
 
     var text_output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text_output.deinit();
-    try writeReport(&report, .text, &text_output.writer);
+    try writeReport(&rep, .text, &text_output.writer);
     try std.testing.expect(std.mem.startsWith(u8, text_output.written(), "Running "));
 
     var json_output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer json_output.deinit();
-    try writeReport(&report, .json, &json_output.writer);
+    try writeReport(&rep, .json, &json_output.writer);
     try std.testing.expect(std.mem.startsWith(u8, json_output.written(), "{\"schema_version\":"));
 }
 
-test "runner parses an explicit output format" {
-    try std.testing.expectEqual(.text, try parseOutputFormat(&.{"scenario"}, .text));
-    try std.testing.expectEqual(.json, try parseOutputFormat(&.{ "scenario", "--format", "json" }, .text));
-    try std.testing.expectError(
-        error.InvalidOutputFormat,
-        parseOutputFormat(&.{ "scenario", "--format", "xml" }, .text),
-    );
-    try std.testing.expectError(
-        error.MissingArgumentValue,
-        parseOutputFormat(&.{ "scenario", "--format" }, .text),
-    );
+test "runner strictly parses output format and executor overrides" {
+    var opts: Options = .{};
+    try applyCliOverrides(&.{"scenario"}, &opts);
+    try std.testing.expectEqual(OutputFormat.text, opts.output_format);
+    try std.testing.expectEqual(Executors.exact(1), opts.executors);
+
+    try applyCliOverrides(&.{ "scenario", "--format", "json", "--executors", "auto" }, &opts);
+    try std.testing.expectEqual(OutputFormat.json, opts.output_format);
+    try std.testing.expectEqual(Executors.auto, opts.executors);
+
+    try applyCliOverrides(&.{ "scenario", "--executors", "4" }, &opts);
+    try std.testing.expectEqual(Executors.exact(4), opts.executors);
+
+    try std.testing.expectError(error.InvalidOutputFormat, applyCliOverrides(&.{ "scenario", "--format", "xml" }, &opts));
+    try std.testing.expectError(error.MissingArgumentValue, applyCliOverrides(&.{ "scenario", "--format" }, &opts));
+    try std.testing.expectError(error.InvalidExecutors, applyCliOverrides(&.{ "scenario", "--executors", "0" }, &opts));
+    try std.testing.expectError(error.UnknownArgument, applyCliOverrides(&.{ "scenario", "--formatt", "json" }, &opts));
 }

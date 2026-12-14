@@ -5,7 +5,7 @@ plus one minimal loopback-only server per protocol. It does not include a test
 harness, external-tool comparisons, result normalization, fault injection, or
 checked-in baselines.
 
-Build all seven executables with Zig 0.16.0:
+Build all seven executables with Zig 0.17.0+:
 
 ```sh
 zig build benchmarks -Doptimize=ReleaseFast
@@ -33,7 +33,7 @@ The servers have no arguments. Each workload documents its accepted arguments:
 ./zig-out/bin/swoop-tcp --help
 ```
 
-客户端默认输出 text；追加 `--format json` 可获得固定 schema 的机器可读结果。
+Clients emit `wrk`-style text by default; append `--format json` for fixed-schema (`schema_version: 1`) machine-readable JSON output. See [docs/guide.md](../docs/guide.md) for the full report contract and [README.md](../README.md) for project overview.
 
 Pass the target as the final positional argument. Targets use protocol URLs:
 `http(s)://host[:port][/path]`, `ws(s)://host[:port][/path]`, or

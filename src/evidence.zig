@@ -1,6 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("swoop_build_options");
+const plan = @import("plan.zig");
+const target = @import("target.zig");
+const threshold = @import("threshold.zig");
 
 pub const max_scenario_name_bytes = 256;
 pub const max_source_revision_bytes = 128;
@@ -65,10 +68,6 @@ pub const Metadata = struct {
         return build_options.swoop_version;
     }
 
-    pub fn talonVersion(_: *const Metadata) []const u8 {
-        return build_options.talon_version;
-    }
-
     pub fn zioVersion(_: *const Metadata) []const u8 {
         return build_options.zio_version;
     }
@@ -78,20 +77,26 @@ pub const Metadata = struct {
     }
 
     pub fn os(_: *const Metadata) []const u8 {
-        return @tagName(builtin.os.tag);
+        return @tagName(builtin.target.os.tag);
     }
 
     pub fn arch(_: *const Metadata) []const u8 {
-        return @tagName(builtin.cpu.arch);
+        return @tagName(builtin.target.cpu.arch);
     }
 };
 
-pub fn configurationHash(options: anytype) [64]u8 {
+pub fn configurationHash(
+    plan_value: plan.Plan,
+    thresholds: []const threshold.Threshold,
+    input: Input,
+    tls_verification: target.TlsVerification,
+) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hashString(&hasher, "swoop-configuration-v1");
-    hashInt(&hasher, options.evidence.random_seed);
-    hashInt(&hasher, options.plan.stages.len);
-    for (options.plan.stages) |stage| switch (stage) {
+    hashInt(&hasher, input.random_seed);
+    hashString(&hasher, @tagName(tls_verification));
+    hashInt(&hasher, plan_value.stages.len);
+    for (plan_value.stages) |stage| switch (stage) {
         .closed_vus => |closed| {
             hashString(&hasher, "closed_vus");
             hashString(&hasher, closed.name);
@@ -109,8 +114,8 @@ pub fn configurationHash(options: anytype) [64]u8 {
             hashString(&hasher, @tagName(open.late_policy));
         },
     };
-    hashInt(&hasher, options.thresholds.len);
-    for (options.thresholds) |condition| {
+    hashInt(&hasher, thresholds.len);
+    for (thresholds) |condition| {
         hashString(&hasher, @tagName(condition));
         switch (condition) {
             .latency_p99_us => |value| hashInt(&hasher, value.less_than),
@@ -127,7 +132,7 @@ pub fn configurationHash(options: anytype) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-fn hashOptionalString(hasher: anytype, value: ?[]const u8) void {
+fn hashOptionalString(hasher: *std.crypto.hash.sha2.Sha256, value: ?[]const u8) void {
     if (value) |bytes| {
         hashInt(hasher, 1);
         hashString(hasher, bytes);
@@ -136,13 +141,27 @@ fn hashOptionalString(hasher: anytype, value: ?[]const u8) void {
     }
 }
 
-fn hashString(hasher: anytype, value: []const u8) void {
+fn hashString(hasher: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
     hashInt(hasher, value.len);
     hasher.update(value);
 }
 
-fn hashInt(hasher: anytype, value: anytype) void {
+fn hashInt(hasher: *std.crypto.hash.sha2.Sha256, value: anytype) void {
     var bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &bytes, @intCast(value), .little);
     hasher.update(&bytes);
+}
+
+test "configuration hash changes when thresholds or TLS verification change" {
+    const stages = [_]plan.Stage{.{ .closed_vus = .{
+        .name = "evidence",
+        .vus = 1,
+        .duration = .fromMilliseconds(1),
+    } }};
+    const p: plan.Plan = .{ .stages = &stages };
+    const first = configurationHash(p, &.{.{ .error_rate = .{ .less_than = 0.1 } }}, .{}, .system);
+    const second = configurationHash(p, &.{.{ .error_rate = .{ .less_than = 0.2 } }}, .{}, .system);
+    const third = configurationHash(p, &.{.{ .error_rate = .{ .less_than = 0.1 } }}, .{}, .self_signed);
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+    try std.testing.expect(!std.mem.eql(u8, &first, &third));
 }

@@ -20,4 +20,11 @@
 - “压测领域”是跨工具通用概念；“swoop 约定”是本项目为得到可靠结果作出的具体选择。
 - 一个场景迭代不等同于一个 HTTP 请求：它可以含多个请求、检查、连接和业务步骤。`swoop` 以 `vu.transaction` 标记需要独立观察的操作。
 
-完成本系列后，可以阅读根目录 [README](../../README.md) 的最小场景，或运行 `zig build test` 将概念与测试联系起来。
+完成本系列后，可以继续阅读：
+
+- 根目录快速开始：[README.zh_CN.md](../../README.zh_CN.md)（[English](../../README.md)）
+- 场景开发与运维指南（English）：[docs/guide.md](../guide.md)
+- 架构与内部实现（English）：[docs/architecture.md](../architecture.md)
+- 文档总览：[docs/README.md](../README.md)
+
+也可以运行 `zig build test` 将概念与测试联系起来。

@@ -1,13 +1,40 @@
 const std = @import("std");
+const swoop = @import("swoop");
 const client_config = @import("config.zig");
 const workload = @import("workload.zig");
+
+const RawOptions = struct {
+    rate: ?u64 = null,
+    vus: ?u32 = null,
+    max_vus: ?u32 = null,
+    duration_ms: u64 = 3000,
+    warmup_ms: u64 = 1000,
+    random_seed: u64 = 1,
+    output_format: swoop.OutputFormat = .text,
+    executors: swoop.Executors = .exact(1),
+
+    fn resolveLoadModel(self: RawOptions) !client_config.LoadModel {
+        if (self.rate != null and self.vus != null) return error.ConflictingLoadModels;
+        if (self.rate) |rate| {
+            return .{ .open_rate = .{
+                .rate = rate,
+                .max_vus = self.max_vus orelse 64,
+            } };
+        }
+        if (self.vus) |vus| {
+            if (self.max_vus != null) return error.OpenRateOptionWithoutRate;
+            return .{ .closed_vus = vus };
+        }
+        return error.MissingLoadModel;
+    }
+};
 
 pub fn parse(
     args: []const []const u8,
     comptime validateTarget: anytype,
     spec: workload.Spec,
 ) !?client_config.Config {
-    var config: client_config.Config = .{
+    var raw: RawOptions = .{
         .duration_ms = spec.default_duration_ms,
     };
     var target: ?[]const u8 = null;
@@ -22,19 +49,26 @@ pub fn parse(
         }
         index += 1;
         if (index == args.len) return error.MissingArgumentValue;
-        if (try parseOption(&config, arg, args[index])) continue;
+        if (try parseOption(&raw, arg, args[index])) continue;
         return error.UnknownArgument;
     }
-    if (config.rate == null and config.vus == null) config.vus = spec.default_vus;
-    try config.validateLoadModel();
-    if (spec.load_models == .closed_vus and config.isOpenRate()) return error.UnsupportedLoadModel;
+    if (raw.rate == null and raw.vus == null) raw.vus = spec.default_vus;
+    const load = try raw.resolveLoadModel();
+    if (spec.load_models == .closed_vus and load == .open_rate) return error.UnsupportedLoadModel;
     const parsed_target = target orelse return error.MissingTarget;
     try validateTarget(parsed_target);
-    config.target = parsed_target;
-    return config;
+    return .{
+        .target = parsed_target,
+        .load = load,
+        .duration_ms = raw.duration_ms,
+        .warmup_ms = raw.warmup_ms,
+        .random_seed = raw.random_seed,
+        .output_format = raw.output_format,
+        .executors = raw.executors,
+    };
 }
 
-fn parseOption(result: *client_config.Config, arg: []const u8, value: []const u8) !bool {
+fn parseOption(result: *RawOptions, arg: []const u8, value: []const u8) !bool {
     if (std.mem.eql(u8, arg, "--rate")) {
         result.rate = try parseBounded(u64, value, 1, 100_000, error.InvalidRate);
     } else if (std.mem.eql(u8, arg, "--vus")) {
@@ -50,6 +84,8 @@ fn parseOption(result: *client_config.Config, arg: []const u8, value: []const u8
     } else if (std.mem.eql(u8, arg, "--format")) {
         result.output_format = std.meta.stringToEnum(@TypeOf(result.output_format), value) orelse
             return error.InvalidOutputFormat;
+    } else if (std.mem.eql(u8, arg, "--executors")) {
+        result.executors = try swoop.parseExecutors(value);
     } else {
         return false;
     }
@@ -111,6 +147,7 @@ pub fn printHelp(io: std.Io, spec: workload.Spec) !void {
         \\  --duration-ms N              measured-stage duration in milliseconds (default: {d})
         \\  --warmup-ms N                warmup-stage duration in milliseconds (default: 1000)
         \\  --seed N                     random seed (default: 1)
+        \\  --executors N|auto           zio executor threads (default: 1)
         \\  --format text|json           result format (default: text)
         \\
     , .{spec.default_duration_ms});
@@ -136,8 +173,8 @@ test "common CLI accepts one target and exactly one load model" {
 
     const parsed = (try parse(&.{ "client", "--vus", "2", "test://target" }, Validator.validate, spec)).?;
     try std.testing.expectEqualStrings("test://target", parsed.target);
-    try std.testing.expectEqual(@as(?u32, 2), parsed.vus);
-    try std.testing.expectEqual((client_config.Config{}).output_format, parsed.output_format);
+    try std.testing.expectEqual(client_config.LoadModel{ .closed_vus = 2 }, parsed.load);
+    try std.testing.expectEqual(swoop.OutputFormat.text, parsed.output_format);
     const json = (try parse(&.{ "client", "--format", "json", "test://target" }, Validator.validate, spec)).?;
     try std.testing.expectEqual(.json, json.output_format);
     try std.testing.expectError(error.InvalidOutputFormat, parse(
@@ -189,38 +226,37 @@ test "common CLI applies benchmark defaults without overriding explicit load opt
     };
 
     const defaults = (try parse(&.{ "client", "test://target" }, Validator.validate, spec)).?;
-    try std.testing.expectEqual(@as(?u32, 10), defaults.vus);
+    try std.testing.expectEqual(client_config.LoadModel{ .closed_vus = 10 }, defaults.load);
     try std.testing.expectEqual(@as(u64, 10_000), defaults.duration_ms);
 
     const explicit_rate = (try parse(&.{ "client", "--rate", "25", "test://target" }, Validator.validate, spec)).?;
-    try std.testing.expectEqual(@as(?u64, 25), explicit_rate.rate);
-    try std.testing.expectEqual(@as(?u32, null), explicit_rate.vus);
+    try std.testing.expectEqual(client_config.LoadModel{ .open_rate = .{ .rate = 25, .max_vus = 64 } }, explicit_rate.load);
 
     const explicit_duration = (try parse(&.{ "client", "--duration-ms", "2500", "test://target" }, Validator.validate, spec)).?;
     try std.testing.expectEqual(@as(u64, 2500), explicit_duration.duration_ms);
 }
 
 test "CLI rejects workload-shape overrides" {
-    var config: client_config.Config = .{ .target = "test://target" };
-    try std.testing.expect(!(try parseOption(&config, "--messages-per-connection", "2")));
-    try std.testing.expect(!(try parseOption(&config, "--payload-bytes", "64")));
-    try std.testing.expect(!(try parseOption(&config, "--latency-p99-ms", "25")));
+    var raw: RawOptions = .{};
+    try std.testing.expect(!(try parseOption(&raw, "--messages-per-connection", "2")));
+    try std.testing.expect(!(try parseOption(&raw, "--payload-bytes", "64")));
+    try std.testing.expect(!(try parseOption(&raw, "--latency-p99-ms", "25")));
 }
 
 test "CLI requires exactly one load model" {
-    var config: client_config.Config = .{ .target = "test://target" };
-    try std.testing.expectError(error.MissingLoadModel, config.validateLoadModel());
-    try std.testing.expect(try parseOption(&config, "--rate", "10"));
-    try config.validateLoadModel();
-    try std.testing.expect(try parseOption(&config, "--vus", "2"));
-    try std.testing.expectError(error.ConflictingLoadModels, config.validateLoadModel());
+    var raw: RawOptions = .{};
+    try std.testing.expectError(error.MissingLoadModel, raw.resolveLoadModel());
+    try std.testing.expect(try parseOption(&raw, "--rate", "10"));
+    try std.testing.expectEqual(client_config.LoadModel{ .open_rate = .{ .rate = 10, .max_vus = 64 } }, try raw.resolveLoadModel());
+    try std.testing.expect(try parseOption(&raw, "--vus", "2"));
+    try std.testing.expectError(error.ConflictingLoadModels, raw.resolveLoadModel());
 }
 
 test "CLI accepts caller-selected VU counts" {
-    var config: client_config.Config = .{ .target = "test://target" };
-    try std.testing.expect(try parseOption(&config, "--vus", "2000"));
-    try std.testing.expectEqual(@as(?u32, 2000), config.vus);
-    try std.testing.expect(try parseOption(&config, "--max-vus", "4000"));
-    try std.testing.expectEqual(@as(?u32, 4000), config.max_vus);
-    try std.testing.expectError(error.InvalidVus, parseOption(&config, "--vus", "0"));
+    var raw: RawOptions = .{};
+    try std.testing.expect(try parseOption(&raw, "--vus", "2000"));
+    try std.testing.expectEqual(@as(?u32, 2000), raw.vus);
+    try std.testing.expect(try parseOption(&raw, "--max-vus", "4000"));
+    try std.testing.expectEqual(@as(?u32, 4000), raw.max_vus);
+    try std.testing.expectError(error.InvalidVus, parseOption(&raw, "--vus", "0"));
 }

@@ -1,66 +1,80 @@
 const std = @import("std");
-const talon = @import("talon");
+const swoop = @import("swoop");
 const zio = @import("zio");
 
 const port: u16 = 19090;
-const max_payload_size: usize = 1024 * 1024;
+const max_payload_size: usize = 64 * 1024;
 
-const App = struct {};
-const Frames = talon.core.framing.LengthPrefixed(.{
+const Frames = swoop.tcp.framing.LengthPrefixed(.{
     .length_type = u32,
     .endian = .big,
     .max_frame = max_payload_size,
 });
 
-const EchoProtocol = struct {
-    pub fn serve(connection: anytype, _: *App) !void {
-        var frames = Frames.init(connection.reader());
-        const writer = connection.writer();
-        var header: [4]u8 = undefined;
+fn handleClient(allocator: std.mem.Allocator, stream: zio.net.Stream) void {
+    defer stream.close();
+    stream.socket.setNoDelay(true) catch {};
 
-        while (true) {
-            connection.waitReadable(.none) catch return;
-            const payload = (try frames.next()) orelse return;
-            if (payload.len == 0) return error.InvalidFrame;
+    const read_buf = allocator.alloc(u8, max_payload_size + 4) catch return;
+    defer allocator.free(read_buf);
+    var reader = stream.reader(read_buf);
 
-            std.mem.writeInt(u32, &header, @intCast(payload.len), .big);
-            try writer.writeAll(&header);
-            try writer.writeAll(payload);
-            try writer.flush();
-            if (connection.isShuttingDown()) return;
-        }
+    var write_buf: [4 * 1024]u8 = undefined;
+    var writer = stream.writer(&write_buf);
+
+    var frames = Frames.init(&reader.interface);
+    var header: [4]u8 = undefined;
+    while (true) {
+        const payload = (frames.next() catch return) orelse return;
+        if (payload.len == 0) return;
+
+        std.mem.writeInt(u32, &header, @intCast(payload.len), .big);
+        writer.interface.writeAll(&header) catch return;
+        writer.interface.writeAll(payload) catch return;
+        writer.interface.flush() catch return;
     }
-};
+}
 
-const Server = talon.core.StreamServer(EchoProtocol, App);
-
-fn signalWatcher(server: *Server, kind: zio.SignalKind) !void {
+fn signalWatcher(stop: *zio.Event, kind: zio.SignalKind) !void {
     var signal = try zio.Signal.init(kind);
     defer signal.deinit();
     try signal.wait();
-    server.shutdown();
+    stop.set();
+}
+
+fn acceptLoop(allocator: std.mem.Allocator, listener: *zio.net.Server, clients: *zio.Group) void {
+    while (true) {
+        const stream = listener.accept(.{}) catch return;
+        clients.spawn(handleClient, .{ allocator, stream }) catch stream.close();
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
-    const runtime = try zio.Runtime.init(init.gpa, .{
+    const rt = try zio.Runtime.init(init.gpa, .{
         .stack_pool = .{
             .maximum_size = 8 * 1024 * 1024,
             .committed_size = 64 * 1024,
         },
     });
-    defer runtime.deinit();
+    defer rt.deinit();
 
     const address = try zio.net.IpAddress.parseIp4("127.0.0.1", port);
-    var listener = try talon.core.TcpListener.listen(address, .{});
-    var app: App = .{};
-    var server = try Server.init(init.gpa, &app, .{
-        .limits = .{ .max_header_size = max_payload_size + 4 },
-    });
-    defer server.deinit();
+    var listener = try address.listen(.{ .reuse_address = true });
+    defer listener.close();
 
+    var stop: zio.Event = .init;
     var signals: zio.Group = .init;
     defer signals.cancel();
-    try signals.spawn(signalWatcher, .{ &server, zio.SignalKind.interrupt });
-    try signals.spawn(signalWatcher, .{ &server, zio.SignalKind.terminate });
-    try server.serve(&listener);
+    try signals.spawn(signalWatcher, .{ &stop, zio.SignalKind.interrupt });
+    try signals.spawn(signalWatcher, .{ &stop, zio.SignalKind.terminate });
+
+    var clients: zio.Group = .init;
+    defer clients.cancel();
+    var accept_group: zio.Group = .init;
+    defer accept_group.cancel();
+    try accept_group.spawn(acceptLoop, .{ init.gpa, &listener, &clients });
+
+    stop.wait() catch {};
+    accept_group.cancel();
+    clients.cancel();
 }

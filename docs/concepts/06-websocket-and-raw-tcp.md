@@ -4,7 +4,7 @@ HTTP 请求天然有一次请求和一次响应的边界；WebSocket 和 TCP 都
 
 ## WebSocket：有消息边界的会话
 
-[src/ws.zig](../../src/ws.zig) 提供 `connect`、`sendText`、`sendBinary`、`receive`、`receiveOptional`、`ping`、`close` 和 `reconnect`。`Session` 由场景持有，不会放回 HTTP 连接池。
+[src/ws.zig](../../src/ws.zig) 通过 `vu.connectWs` 建立基于 RFC 6455 的 `Session`，并在其上直接提供 `sendText`、`sendBinary`、`receive`、`receiveOptional`、`ping`、`close` 和 `reconnect`。`Session` 由场景持有，不会放回 HTTP 连接池。
 
 - `receive` 在对端正常关闭时返回 `WsRemoteClosed`；`receiveOptional` 则返回 `null`。选哪一个取决于关闭是否是预期协议事件。
 - 会话生命周期会统计连接、消息和 payload 字节。`deinit()` 负责关闭并退休连接，应使用 `defer` 保证执行。
@@ -15,16 +15,16 @@ HTTP 请求天然有一次请求和一次响应的边界；WebSocket 和 TCP 都
 
 ## raw TCP：字节流，而非消息协议
 
-[src/tcp.zig](../../src/tcp.zig) 的 `connect` 返回 `Stream`，提供受计量的 `reader()`/`writer()` 和便利方法 `read`、`readAtLeast`、`writeAll`、`flush`、半关闭及超时设置。TCP 自身没有“消息”或“请求-响应”边界；场景必须实现自己的 framing，例如定长、分隔符或长度前缀。
+[src/tcp.zig](../../src/tcp.zig) 通过 `vu.connectTcp` 返回 `Stream`，提供受计量的 `reader()`/`writer()` 和便利方法 `read`、`readAtLeast`、`writeAll`、`flush`、半关闭及超时设置，并内置零拷贝 `swoop.tcp.framing`（`Delimited` 与 `LengthPrefixed`）。
 
 ```zig
-var stream = try swoop.tcp.connect(vu, .{ .host = "127.0.0.1", .port = 19090 });
+var stream = try vu.connectTcp(.{ .host = "127.0.0.1", .port = 19090 });
 defer stream.deinit();
 try stream.writeAll(frame);
 try stream.flush();
 _ = try stream.readAtLeast(reply_buffer, expected_length);
 ```
 
-reader/writer 会把实际 I/O 字节累加到 TCP 指标。调用框架或 Talon 的 framing 工具时，若它返回 `FrameTooLarge`、`PartialFrame` 或 `InvalidFrame`，应通过 `normalizeReadError`/`normalizeWriteError` 映射为资源或协议错误，避免把协议错误误归为网络失败。
+reader/writer 会把实际 I/O 字节累加到 TCP 与全局线速指标。调用内置 `swoop.tcp.framing` 时，若返回 `FrameTooLarge`、`PartialFrame` 或 `InvalidFrame`，应通过 `normalizeReadError`/`normalizeWriteError` 映射为资源或协议错误，避免把协议错误误归为网络失败。
 
 TCP 连接选项包含连接、读、写超时和读写 buffer 大小。连接和缓冲区都受上限约束；对端关闭、超时、DNS/connect、协议错误也被分开报告。raw TCP 当前不提供 TLS：不要把 `tcp://...:443` 自动视为安全 TLS 测试。

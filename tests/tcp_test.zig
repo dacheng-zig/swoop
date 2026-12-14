@@ -1,16 +1,17 @@
 const std = @import("std");
 const swoop = @import("swoop");
-const talon = @import("talon");
 const zio = @import("zio");
+const test_server = @import("test_server.zig");
 
 test "TCP connect options reject invalid endpoints and unbounded buffers" {
     try (swoop.tcp.ConnectOptions{ .host = "localhost", .port = 1 }).validate();
     try (swoop.tcp.ConnectOptions{ .host = "127.0.0.1", .port = 1 }).validate();
     try (swoop.tcp.ConnectOptions{ .host = "::1", .port = 1 }).validate();
-    try (swoop.tcp.ConnectOptions{
-        .host = "cache.example.test",
-        .port = 6379,
-    }).validate();
+    try (swoop.tcp.ConnectOptions{ .host = "cache.example.test", .port = 6379 }).validate();
+    const from_url = try swoop.tcp.ConnectOptions.fromUrl("tcp://127.0.0.1:6379");
+    try std.testing.expectEqualStrings("127.0.0.1", from_url.host);
+    try std.testing.expectEqual(@as(u16, 6379), from_url.port);
+
     try std.testing.expectError(error.TcpInvalidEndpoint, (swoop.tcp.ConnectOptions{
         .host = "",
         .port = 6379,
@@ -27,7 +28,7 @@ test "TCP connect options reject invalid endpoints and unbounded buffers" {
     try std.testing.expectError(error.TcpResourceLimit, (swoop.tcp.ConnectOptions{
         .host = "localhost",
         .port = 1,
-        .write_buffer_size = swoop.limits.max_tcp_buffer_bytes + 1,
+        .write_buffer_size = swoop.tcp.max_buffer_bytes + 1,
     }).validate());
 }
 
@@ -49,20 +50,16 @@ test "TCP direct I/O meters real loopback bytes and lifecycle once" {
             try std.testing.expectEqualStrings("hello", &request);
             try socket.writeAll("world", .fromSeconds(1));
         }
+    };
 
-        fn exercise(io: std.Io, p: u16) !void {
-            var environment = try swoop.http.Environment.initSystem(std.testing.allocator, io);
-            defer environment.deinit();
-            var protocol_state: swoop.metrics.ProtocolState = .{};
-            var shard: swoop.metrics.Shard = .{};
-            var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-            defer vu.deinit();
+    const Scenario = struct {
+        port: u16,
 
-            var stream = try swoop.tcp.connect(&vu, .{
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            var stream = try vu.connectTcp(.{
                 .host = "127.0.0.1",
-                .port = p,
-                .read_timeout = .fromSeconds(1),
-                .write_timeout = .fromSeconds(1),
+                .port = self.port,
+                .timeouts = .{ .read = .fromSeconds(1), .write = .fromSeconds(1) },
             });
             try stream.writeAll("hello");
             try stream.flush();
@@ -72,62 +69,78 @@ test "TCP direct I/O meters real loopback bytes and lifecycle once" {
 
             stream.deinit();
             stream.deinit();
-            try std.testing.expectEqual(@as(u64, 1), shard.tcp.connections_opened);
-            try std.testing.expectEqual(@as(u64, 1), shard.tcp.connections_closed);
-            try std.testing.expectEqual(@as(u64, 5), shard.tcp.bytes_sent);
-            try std.testing.expectEqual(@as(u64, 5), shard.tcp.bytes_received);
-            try std.testing.expectEqual(@as(u64, 0), protocol_state.tcp_active.load(.acquire));
-            try std.testing.expectEqual(@as(u64, 1), protocol_state.tcp_peak.load(.acquire));
         }
     };
 
     var group: zio.Group = .init;
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
-    try group.spawn(Fns.exercise, .{ rt.io(), port });
+
+    var scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 30);
+    defer report.deinit();
     try group.wait();
-    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(@as(u64, 0), report.failed);
+    try std.testing.expectEqual(@as(u64, 0), report.canceled);
+    try std.testing.expectEqual(@as(u64, 1), report.tcp.connections_opened);
+    try std.testing.expectEqual(@as(u64, 1), report.tcp.connections_closed);
+    try std.testing.expectEqual(@as(u64, 5), report.tcp.bytes_sent);
+    try std.testing.expectEqual(@as(u64, 5), report.tcp.bytes_received);
+    try std.testing.expectEqual(@as(u64, 5), report.bytes_sent);
+    try std.testing.expectEqual(@as(u64, 5), report.bytes_received);
+    try std.testing.expectEqual(@as(u64, 0), report.tcp.active_connections);
+    try std.testing.expectEqual(@as(u64, 1), report.tcp.peak_active_connections);
 }
 
-test "TCP stable errors map to transaction taxonomy" {
+test "TCP stable errors map to transaction taxonomy and preserve connect cause" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
-    var environment = try swoop.http.Environment.initSystem(std.testing.allocator, rt.io());
-    defer environment.deinit();
-    var protocol_state: swoop.metrics.ProtocolState = .{};
-    var shard: swoop.metrics.Shard = .{};
-    var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-    defer vu.deinit();
 
-    const Cases = struct {
-        fn dns(_: *swoop.Vu) !void {
-            return error.TcpDnsFailed;
-        }
-        fn connect(_: *swoop.Vu) !void {
-            return error.TcpConnectFailed;
-        }
-        fn timeout(_: *swoop.Vu) !void {
-            return error.TcpTimeout;
-        }
-        fn remote(_: *swoop.Vu) !void {
-            return error.TcpRemoteClosed;
-        }
-        fn protocol(_: *swoop.Vu) !void {
-            return error.TcpProtocolFailed;
-        }
-        fn resource(_: *swoop.Vu) !void {
-            return error.TcpResourceLimit;
+    var closed_listener = try (try zio.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(.{});
+    const closed_port = closed_listener.socket.address.ip.getPort();
+    closed_listener.close();
+
+    const Scenario = struct {
+        closed_port: u16,
+
+        const Cases = struct {
+            fn dns(_: *swoop.Vu) !void {
+                return error.TcpDnsFailed;
+            }
+            fn timeout(_: *swoop.Vu) !void {
+                return error.TcpTimeout;
+            }
+            fn remote(_: *swoop.Vu) !void {
+                return error.TcpRemoteClosed;
+            }
+            fn protocol(_: *swoop.Vu) !void {
+                return error.TcpProtocolFailed;
+            }
+            fn resource(_: *swoop.Vu) !void {
+                return error.TcpResourceLimit;
+            }
+            fn connectRefused(vu: *swoop.Vu, port: u16) !void {
+                var stream = try vu.connectTcp(.{ .host = "127.0.0.1", .port = port });
+                defer stream.deinit();
+            }
+        };
+
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            try std.testing.expectError(error.TcpDnsFailed, vu.transaction("tcp.dns", Cases.dns, .{}));
+            try std.testing.expectError(error.TcpConnectFailed, vu.transaction("tcp.connect", Cases.connectRefused, .{self.closed_port}));
+            try std.testing.expectError(error.TcpTimeout, vu.transaction("tcp.timeout", Cases.timeout, .{}));
+            try std.testing.expectError(error.TcpRemoteClosed, vu.transaction("tcp.remote", Cases.remote, .{}));
+            try std.testing.expectError(error.TcpProtocolFailed, vu.transaction("tcp.protocol", Cases.protocol, .{}));
+            try std.testing.expectError(error.TcpResourceLimit, vu.transaction("tcp.resource", Cases.resource, .{}));
         }
     };
 
-    try std.testing.expectError(error.TcpDnsFailed, vu.transaction("tcp.dns", Cases.dns, .{}));
-    try std.testing.expectError(error.TcpConnectFailed, vu.transaction("tcp.connect", Cases.connect, .{}));
-    try std.testing.expectError(error.TcpTimeout, vu.transaction("tcp.timeout", Cases.timeout, .{}));
-    try std.testing.expectError(error.TcpRemoteClosed, vu.transaction("tcp.remote", Cases.remote, .{}));
-    try std.testing.expectError(error.TcpProtocolFailed, vu.transaction("tcp.protocol", Cases.protocol, .{}));
-    try std.testing.expectError(error.TcpResourceLimit, vu.transaction("tcp.resource", Cases.resource, .{}));
+    var scenario: Scenario = .{ .closed_port = closed_port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 30);
+    defer report.deinit();
 
-    const expected = [_]swoop.metrics.ErrorCode{
+    const expected = [_]swoop.ErrorCode{
         .dns,
         .connect,
         .timeout,
@@ -135,12 +148,14 @@ test "TCP stable errors map to transaction taxonomy" {
         .protocol,
         .resource_limit,
     };
-    for (expected, shard.error_samples[0..expected.len]) |code, sample| {
+    const samples = report.errorSamples();
+    for (expected, samples[0..expected.len]) |code, sample| {
         try std.testing.expectEqual(code, sample.code);
     }
+    try std.testing.expectEqualStrings("ConnectionRefused", samples[1].messageSlice());
 }
 
-test "TCP metered reader supports Talon framing and normalizes frame errors" {
+test "TCP metered reader supports built-in framing and normalizes frame errors" {
     const rt = try zio.Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
 
@@ -162,27 +177,24 @@ test "TCP metered reader supports Talon framing and normalizes frame errors" {
                 socket.close();
             }
         }
+    };
+
+    const Scenario = struct {
+        port: u16,
 
         fn connectStream(vu: *swoop.Vu, p: u16) !swoop.tcp.Stream {
-            return swoop.tcp.connect(vu, .{
+            return vu.connectTcp(.{
                 .host = "127.0.0.1",
                 .port = p,
-                .read_timeout = .fromSeconds(1),
+                .timeouts = .{ .read = .fromSeconds(1) },
             });
         }
 
-        fn exercise(io: std.Io, p: u16) !void {
-            var environment = try swoop.http.Environment.initSystem(std.testing.allocator, io);
-            defer environment.deinit();
-            var protocol_state: swoop.metrics.ProtocolState = .{};
-            var shard: swoop.metrics.Shard = .{};
-            var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-            defer vu.deinit();
-
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
             {
-                var stream = try connectStream(&vu, p);
+                var stream = try connectStream(vu, self.port);
                 defer stream.deinit();
-                var frames = talon.core.framing.Delimited(.{
+                var frames = swoop.tcp.framing.Delimited(.{
                     .delimiter = "\r\n",
                     .max_frame = 16,
                 }).init(stream.reader());
@@ -191,9 +203,9 @@ test "TCP metered reader supports Talon framing and normalizes frame errors" {
                 try std.testing.expectEqual(@as(?[]const u8, null), try frames.next());
             }
             {
-                var stream = try connectStream(&vu, p);
+                var stream = try connectStream(vu, self.port);
                 defer stream.deinit();
-                var frames = talon.core.framing.LengthPrefixed(.{
+                var frames = swoop.tcp.framing.LengthPrefixed(.{
                     .length_type = u16,
                     .endian = .big,
                     .max_frame = 8,
@@ -203,9 +215,9 @@ test "TCP metered reader supports Talon framing and normalizes frame errors" {
                 try std.testing.expectEqual(@as(?[]const u8, null), try frames.next());
             }
             {
-                var stream = try connectStream(&vu, p);
+                var stream = try connectStream(vu, self.port);
                 defer stream.deinit();
-                var frames = talon.core.framing.Delimited(.{
+                var frames = swoop.tcp.framing.Delimited(.{
                     .delimiter = "\r\n",
                     .max_frame = 16,
                 }).init(stream.reader());
@@ -219,9 +231,9 @@ test "TCP metered reader supports Talon framing and normalizes frame errors" {
                 }
             }
             {
-                var stream = try connectStream(&vu, p);
+                var stream = try connectStream(vu, self.port);
                 defer stream.deinit();
-                var frames = talon.core.framing.Delimited(.{
+                var frames = swoop.tcp.framing.Delimited(.{
                     .delimiter = "\r\n",
                     .max_frame = 8,
                 }).init(stream.reader());
@@ -234,20 +246,23 @@ test "TCP metered reader supports Talon framing and normalizes frame errors" {
                     return error.ExpectedFrameTooLarge;
                 }
             }
-
-            try std.testing.expectEqual(@as(u64, 38), shard.tcp.bytes_received);
-            try std.testing.expectEqual(@as(u64, 4), shard.tcp.connections_opened);
-            try std.testing.expectEqual(@as(u64, 4), shard.tcp.connections_closed);
-            try std.testing.expectEqual(@as(u64, 0), protocol_state.tcp_active.load(.acquire));
         }
     };
 
     var group: zio.Group = .init;
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
-    try group.spawn(Fns.exercise, .{ rt.io(), port });
+
+    var scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 30);
+    defer report.deinit();
     try group.wait();
-    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(@as(u64, 0), report.failed);
+    try std.testing.expectEqual(@as(u64, 0), report.canceled);
+    try std.testing.expectEqual(@as(u64, 38), report.tcp.bytes_received);
+    try std.testing.expectEqual(@as(u64, 4), report.tcp.connections_opened);
+    try std.testing.expectEqual(@as(u64, 4), report.tcp.connections_closed);
 }
 
 test "TCP send half-close preserves the response side" {
@@ -272,20 +287,16 @@ test "TCP send half-close preserves the response side" {
             try std.testing.expectEqualStrings("request", request[0..length]);
             try socket.writeAll("final", .fromSeconds(1));
         }
+    };
 
-        fn exercise(io: std.Io, p: u16) !void {
-            var environment = try swoop.http.Environment.initSystem(std.testing.allocator, io);
-            defer environment.deinit();
-            var protocol_state: swoop.metrics.ProtocolState = .{};
-            var shard: swoop.metrics.Shard = .{};
-            var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-            defer vu.deinit();
+    const Scenario = struct {
+        port: u16,
 
-            var stream = try swoop.tcp.connect(&vu, .{
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            var stream = try vu.connectTcp(.{
                 .host = "127.0.0.1",
-                .port = p,
-                .read_timeout = .fromSeconds(1),
-                .write_timeout = .fromSeconds(1),
+                .port = self.port,
+                .timeouts = .{ .read = .fromSeconds(1), .write = .fromSeconds(1) },
             });
             defer stream.deinit();
             try stream.writeAll("request");
@@ -294,17 +305,22 @@ test "TCP send half-close preserves the response side" {
             var response: [5]u8 = undefined;
             _ = try stream.readAtLeast(&response, response.len);
             try std.testing.expectEqualStrings("final", &response);
-            try std.testing.expectEqual(@as(u64, 7), shard.tcp.bytes_sent);
-            try std.testing.expectEqual(@as(u64, 5), shard.tcp.bytes_received);
         }
     };
 
     var group: zio.Group = .init;
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
-    try group.spawn(Fns.exercise, .{ rt.io(), port });
+
+    var scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 30);
+    defer report.deinit();
     try group.wait();
-    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(@as(u64, 0), report.failed);
+    try std.testing.expectEqual(@as(u64, 0), report.canceled);
+    try std.testing.expectEqual(@as(u64, 7), report.tcp.bytes_sent);
+    try std.testing.expectEqual(@as(u64, 5), report.tcp.bytes_received);
 }
 
 test "TCP peer disconnect and read timeout retain distinct causes" {
@@ -323,24 +339,21 @@ test "TCP peer disconnect and read timeout retain distinct causes" {
             defer silent.close();
             try zio.sleep(.fromMilliseconds(100));
         }
+    };
+
+    const Scenario = struct {
+        port: u16,
 
         fn readOne(_: *swoop.Vu, stream: *swoop.tcp.Stream) !void {
             var byte: [1]u8 = undefined;
             _ = try stream.read(&byte);
         }
 
-        fn exercise(io: std.Io, p: u16) !void {
-            var environment = try swoop.http.Environment.initSystem(std.testing.allocator, io);
-            defer environment.deinit();
-            var protocol_state: swoop.metrics.ProtocolState = .{};
-            var shard: swoop.metrics.Shard = .{};
-            var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-            defer vu.deinit();
-
-            var closed = try swoop.tcp.connect(&vu, .{
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            var closed = try vu.connectTcp(.{
                 .host = "127.0.0.1",
-                .port = p,
-                .read_timeout = .fromSeconds(1),
+                .port = self.port,
+                .timeouts = .{ .read = .fromSeconds(1) },
             });
             defer closed.deinit();
             try std.testing.expectError(
@@ -348,32 +361,32 @@ test "TCP peer disconnect and read timeout retain distinct causes" {
                 vu.transaction("tcp.remote", readOne, .{&closed}),
             );
 
-            var silent = try swoop.tcp.connect(&vu, .{
+            var silent = try vu.connectTcp(.{
                 .host = "127.0.0.1",
-                .port = p,
-                .read_timeout = .fromMilliseconds(10),
+                .port = self.port,
+                .timeouts = .{ .read = .fromMilliseconds(10) },
             });
             defer silent.deinit();
             try std.testing.expectError(
                 error.TcpTimeout,
                 vu.transaction("tcp.timeout", readOne, .{&silent}),
             );
-
-            try std.testing.expectEqual(swoop.metrics.ErrorCode.remote_closed, shard.error_samples[0].code);
-            try std.testing.expectEqual(swoop.metrics.ErrorCode.timeout, shard.error_samples[1].code);
-            silent.deinit();
-            try std.testing.expectEqual(@as(u64, 2), shard.tcp.connections_opened);
-            try std.testing.expectEqual(@as(u64, 2), shard.tcp.connections_closed);
-            try std.testing.expectEqual(@as(u64, 0), protocol_state.tcp_active.load(.acquire));
         }
     };
 
     var group: zio.Group = .init;
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
-    try group.spawn(Fns.exercise, .{ rt.io(), port });
+
+    var scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 150);
+    defer report.deinit();
     try group.wait();
-    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(swoop.ErrorCode.remote_closed, report.errorSamples()[0].code);
+    try std.testing.expectEqual(swoop.ErrorCode.timeout, report.errorSamples()[1].code);
+    try std.testing.expectEqual(@as(u64, 2), report.tcp.connections_opened);
+    try std.testing.expectEqual(@as(u64, 2), report.tcp.connections_closed);
 }
 
 test "TCP write backpressure times out with fixed bounded storage" {
@@ -391,19 +404,16 @@ test "TCP write backpressure times out with fixed bounded storage" {
             try socket.socket.setReceiveBufferSize(16 * 1024);
             try zio.sleep(.fromMilliseconds(300));
         }
+    };
 
-        fn exercise(io: std.Io, p: u16) !void {
-            var environment = try swoop.http.Environment.initSystem(std.testing.allocator, io);
-            defer environment.deinit();
-            var protocol_state: swoop.metrics.ProtocolState = .{};
-            var shard: swoop.metrics.Shard = .{};
-            var vu = swoop.Vu.init(&environment, &protocol_state, 0, &shard);
-            defer vu.deinit();
+    const Scenario = struct {
+        port: u16,
 
-            var stream = try swoop.tcp.connect(&vu, .{
+        pub fn run(self: *@This(), vu: *swoop.Vu) !void {
+            var stream = try vu.connectTcp(.{
                 .host = "127.0.0.1",
-                .port = p,
-                .write_timeout = .fromMilliseconds(10),
+                .port = self.port,
+                .timeouts = .{ .write = .fromMilliseconds(10) },
                 .write_buffer_size = 16 * 1024,
             });
             defer stream.deinit();
@@ -417,16 +427,12 @@ test "TCP write backpressure times out with fixed bounded storage" {
                     try std.testing.expectEqual(error.TcpTimeout, err);
                     const elapsed = zio.Timestamp.now(.monotonic).toNanoseconds() -| started;
                     try std.testing.expect(elapsed < std.time.ns_per_s);
-                    stream.deinit();
-                    try std.testing.expectEqual(@as(u64, 0), protocol_state.tcp_active.load(.acquire));
                     return;
                 };
                 stream.flush() catch |err| {
                     try std.testing.expectEqual(error.TcpTimeout, err);
                     const elapsed = zio.Timestamp.now(.monotonic).toNanoseconds() -| started;
                     try std.testing.expect(elapsed < std.time.ns_per_s);
-                    stream.deinit();
-                    try std.testing.expectEqual(@as(u64, 0), protocol_state.tcp_active.load(.acquire));
                     return;
                 };
             }
@@ -437,7 +443,74 @@ test "TCP write backpressure times out with fixed bounded storage" {
     var group: zio.Group = .init;
     defer group.cancel();
     try group.spawn(Fns.serve, .{&listener});
-    try group.spawn(Fns.exercise, .{ rt.io(), port });
+
+    var scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 250);
+    defer report.deinit();
     try group.wait();
-    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(@as(u64, 0), report.failed);
+    try std.testing.expectEqual(@as(u64, 0), report.canceled);
+    try std.testing.expectEqual(@as(u64, 0), report.tcp.active_connections);
+}
+
+test "TCP Stream.delimitedReader automatically classifies frame and timeout errors" {
+    const rt = try zio.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    var listener = try (try zio.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(.{});
+    defer listener.close();
+    const port = listener.socket.address.ip.getPort();
+
+    const Fns = struct {
+        fn serve(l: *zio.net.Server) !void {
+            var oversized = try l.accept(.{});
+            try oversized.writeAll("123456789\r\n", .fromSeconds(1));
+            oversized.close();
+
+            var silent = try l.accept(.{});
+            defer silent.close();
+            try zio.sleep(.fromMilliseconds(100));
+        }
+    };
+
+    const Scenario = struct {
+        port: u16,
+
+        fn readFrame(self: *const @This(), vu: *swoop.Vu, timeout_ms: u64) !void {
+            var stream = try vu.connectTcp(.{
+                .host = "127.0.0.1",
+                .port = self.port,
+                .timeouts = .{ .read = .fromMilliseconds(timeout_ms) },
+            });
+            defer stream.deinit();
+            var frames = stream.delimitedReader(.{ .delimiter = "\r\n", .max_frame = 4 });
+            _ = try frames.next();
+        }
+
+        pub fn run(self: *const @This(), vu: *swoop.Vu) !void {
+            try std.testing.expectError(
+                error.TcpResourceLimit,
+                vu.transaction("frame.limit", readFrame, .{ self, @as(u64, 1000) }),
+            );
+            try std.testing.expectError(
+                error.TcpTimeout,
+                vu.transaction("frame.timeout", readFrame, .{ self, @as(u64, 10) }),
+            );
+        }
+    };
+
+    var group: zio.Group = .init;
+    defer group.cancel();
+    try group.spawn(Fns.serve, .{&listener});
+
+    const scenario: Scenario = .{ .port = port };
+    var report = try test_server.runOnce(&scenario, rt.io(), 150);
+    defer report.deinit();
+    try group.wait();
+
+    const samples = report.errorSamples();
+    try std.testing.expectEqual(@as(usize, 2), samples.len);
+    try std.testing.expectEqual(swoop.ErrorCode.resource_limit, samples[0].code);
+    try std.testing.expectEqual(swoop.ErrorCode.timeout, samples[1].code);
 }
